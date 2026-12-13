@@ -299,6 +299,26 @@ fn run_enroll(
                     logw!("onEnrollmentFrame callback failed: {e:?}");
                 }
             } else if status == unlock::FRAME_FINISHED {
+                // SenseTime GPU enroll completes in 1-2 frames; keep camera preview
+                // streaming smoothly while stepping remaining progress 5->4->3->2->1
+                // so ColorOS FaceEnrollNewActivity renders a smooth live preview.
+                let mut rem = progress_remaining.min(4);
+                while rem >= 1 && !cancel.load(Ordering::SeqCst) && camera::camera_error() == 0 {
+                    notify_enroll_progress(&callback, 0, rem);
+                    let step_deadline = Instant::now() + Duration::from_millis(160);
+                    while Instant::now() < step_deadline
+                        && !cancel.load(Ordering::SeqCst)
+                        && camera::camera_error() == 0
+                    {
+                        if !camera::wait_frame(step_deadline) {
+                            break;
+                        }
+                        while let Some(img) = camera.acquire_latest() {
+                            camera.delete_image(img);
+                        }
+                    }
+                    rem -= 1;
+                }
                 break;
             }
         }
