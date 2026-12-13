@@ -1,0 +1,56 @@
+############################################################
+# SenseTime License
+# License Product: FaceAuth
+# Expiration: 19700101~20990101
+# License SN: 0afba29a-8324-4a70-b741-6d59f6d7da7a
+# 本软件产品为商汤科技的核心软件产品，商汤科技对其拥有著作权。严禁将本软
+# 件产品的整体或部分（包括正式包，测试包，授权文件，模型等）以任何形式泄
+# 露给任何未经商汤科技书面授权的第三方，或者发布到任何有可能使未经商汤科
+# 技书面授权的第三方获取到上述软件产品的公开网络平台（如开源社区、第三方
+# 平台的个人空间等）。如发现上述未经允许泄露或者发布上述软件产品的行为，
+# 商汤科技将追究泄露方或发布方的法律责任。
+# This software product (so called “the PRODUCT”) is one of
+# the key software products of Sensetime Corp. Sensetime Corp.
+# owns the copyright of the PRODUCT. It is seriously forbidden
+# to disclose the whole or part of the PRODUCT (including formal
+# packages, test packages, license documents, models, etc.) in
+# any form to any third party that has not been licensed in
+# written by Sensetime Corp. or publish to any public network
+# platforms (such as open source community, personal space of
+# third party platform, etc.) where third parties that have not
+# been licensed in writing by Sensetime Corp. have possibility
+# to access the PRODUCT. In the event that the above-mentioned
+# unauthorized disclosure or publishing of the PRODUCT is found,
+# Sensetime Corp. will investigate the legal liability of the
+# discloser or the publisher.
+############################################################
+sGfdd4hav5Sr5ibX1RavjaiKWVxSLHJA/5YKZoYIpcV/JALNM+kz8fN+ZBR0
+I1kJNyYn29yRbPODLT7oF7KlfLbggDOdQKLdcGFrlHK3yYwD6dzrA3Z8uxC+
+T13bsauNljhbMkvS+dwiIHLv2sYr1jl3ukABpSiDxuFQ68y1aRFY7wcFAQAA
+AAEAAAB3s4Ys1MVEP9lnOEZQtDWlS1vBMc1JF+OATNU1f94oj1oxrUi6kwVx
+yCb630SWuPFD1sm9CobE9l9/N1H/kEbwF7SMmGEMu1EuroQTFppr7GLYbPGs
+A7DbtHzzL9R5S4YcXVSeoaPwddy369S34lXk5vudM3bLY6K4FFCQ44wS5LQw
+LrN92ohemYAzQ9joP4oNofzKf54VZ4LfbVF25NF13n1QbjrTKePHuTIOMLB1
+x6ruSIX7TJRBgIQWM3rkoWgSHYjazkTnaoLOs9NXfZTiIEzV41LgfZ5cKJpR
+gnsju2hou26AuzzR87DjZ/a7znnh8nmjmJOZA/MGnUJ1m0LTAQABAAAAAAAD
+AAAAAAAAAAAAAADsMfv+5EfZVCH2oNzbUqV+Ted0aTTx2R1eahPmMG+4n/Y4
+SXqBwgDsLt6LJwYk6EuJHaY4dxWw2B/bMCj4BkUH6Fwpym9HH1G8kpjU/kh5
+hWdg1aLvrjtZT+IkeCfdKGLGM3UpasJrMHR8qCTSS07Dc2YaQSZSf1u7YTui
+q2urKhata2GVLW910s5bcH/iKaVinksMv7biiEFr11lSwdE1N2FgKUULlRJV
+gQtLGmPAzkWzj0Kt/Rsc0Cz3cn/6/l7SY7y3
+------------------------------------------------------------
+sGfddy4Tki4UExG47TCs6jF4hCWnOUnatBHGa94YGvgn8RVk1UwpHgC/wf2S
+/emsSk/vobgjyokC/BDwachR9LIEYWP6Gnz3GBkmnlgTpjEP1lLPm2z7xMvl
+ZtFyMXE2xZzqGbeFLccsKLYhAtN/gql9U4Ld2iHe9Wk++pxcPjp0LJuwAQAA
+AAIAAAC0HOP+EsUbB2k2EcJ7CVWZZbEeHCcw5E71GrJLIdExcGmjpy1DEnZS
+dqLfquRNR8+LSG7YfVRmIrjLZDmVgqdpBXRCcjjUc1tBKqRFm7v9bSAmBGBi
+khu8wVHBQHgKJ9V0irOVDX0mQsXNgw4wtIfqYLM9ml7RQtwfG8w4VN5+17mV
+4G5YXqhWFm8uqXjoaHTAxCuOMo5o3qRpFPQkbmxvqpi9anLZ6tzGyDe9+cfW
+8CsetgTz0g/6f+ImZr3ke2MfCb7PhV4wxTiqb6zvPXcPYs/WE5spVSk0qKJT
+dh5XfnysjkO/rCoAkHCJRMt2kYD9mHK560Uuq/QLYvMjFM5zAAAAAAAAAAAA
+AAAAAAAAAAAAAAAd1fnSuJRPn2tbwqRGL0wMwuhiifW57FK/GOccCRWVG3zs
+8oHZsUBUP1IfEDmCqakNcMxocsXr8RDnspz20ShkHt6gw2RkL26W98Oc+ZJV
+5dx1RUPBdJH8JXz3IOXWZUl0eC5dVVWg1pxpRVkUR21A2K7u/kMD1TQ9+ndx
+rtnhcKzv4oeTVBji/OWNUWGZc6tMitZKhiMcqHIxE3B4XRZXrSxHk1XK2icR
+0cuYvZL8PDcROlCiNSy3cf2t
+############################################################

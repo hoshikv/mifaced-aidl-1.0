@@ -1,19 +1,22 @@
 use crate::{logi, logw};
+use std::ffi::{CStr, CString};
 use std::fs;
+use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-const WIDTH: usize = 640;
-const HEIGHT: usize = 480;
-const DESC_LEN: usize = 256;
-const ENROLL_SAMPLES: usize = 5;
-const ENROLL_MIN_INTERVAL_MS: u128 = 320;
-const AUTH_MATCH_THRESHOLD: f32 = 0.54;
-const AUTH_CONFIRM_FRAMES: u32 = 1;
+const WIDTH: i32 = 640;
+const HEIGHT: i32 = 480;
+const PIXEL_FORMAT_NV12: i32 = 2;
+// Marble front camera sensorOrientation=270, portrait displayRotation=0 ->
+// HyperOS Camera2Util.getImageAngle() = (720 - 270) % 360 = 90 -> FaceOrientation::RIGHT = 8.
+const ORIENTATION_PORTRAIT_FRONT: i32 = 8;
 
-const MAGIC: &[u8; 8] = b"MIFACE2D";
-const STORAGE_VERSION: u32 = 1;
+const ST_LICENSE: &str = include_str!("st_license.txt");
+
+const META_MAGIC: &[u8; 8] = b"STMFACE1";
 
 // Android Face AcquiredInfo codes understood by ColorOS UI
 pub const HINT_GOOD: u32 = 0;
@@ -21,13 +24,133 @@ pub const HINT_TOO_BRIGHT: u32 = 2;
 pub const HINT_TOO_DARK: u32 = 3;
 pub const HINT_TOO_CLOSE: u32 = 4;
 pub const HINT_TOO_FAR: u32 = 5;
+pub const HINT_FACE_TOO_HIGH: u32 = 6;
+pub const HINT_FACE_TOO_LOW: u32 = 7;
+pub const HINT_FACE_TOO_RIGHT: u32 = 8;
+pub const HINT_FACE_TOO_LEFT: u32 = 9;
 pub const HINT_NOT_DETECTED: u32 = 11;
 pub const HINT_BLURRY: u32 = 12;
 
-#[derive(Clone)]
-struct FaceTemplate {
-    id: i32,
-    samples: Vec<[f32; DESC_LEN]>,
+const LIB_SEARCH_PATHS: &[&str] = &[
+    "/odm/lib64/libstfaceunlockocl.so",
+    "/vendor/lib64/libstfaceunlockocl.so",
+    "libstfaceunlockocl.so",
+];
+
+#[repr(C)]
+struct StImage {
+    data: *const u8,
+    pixel_format: c_int,
+    width: c_int,
+    height: c_int,
+    stride: c_int,
+}
+
+#[repr(C)]
+struct StFaceIdInfo {
+    face_id: c_int,
+    image_count: c_int,
+    reserved: [c_int; 2],
+}
+
+#[repr(C)]
+struct StTemplateInfo {
+    face_count: c_int,
+    max_face_count: c_int,
+    _pad: usize,
+    face_infos: *const StFaceIdInfo,
+}
+
+type FnInitLicense = unsafe extern "C" fn(*const c_char) -> c_int;
+type FnAuthInit = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
+type FnAuthDeinit = unsafe extern "C" fn() -> c_int;
+type FnSetGpuPriority = unsafe extern "C" fn(c_int);
+type FnSetOrientation = unsafe extern "C" fn(c_int) -> c_int;
+type FnEnroll = unsafe extern "C" fn(*const StImage, c_int, *mut c_int) -> c_int;
+type FnUnlock = unsafe extern "C" fn(*const StImage, c_int, *mut c_int, c_int) -> c_int;
+type FnReset = unsafe extern "C" fn() -> c_int;
+type FnDeleteFace = unsafe extern "C" fn(c_int) -> c_int;
+type FnDeleteAllFace = unsafe extern "C" fn() -> c_int;
+type FnGetTemplateInfo = unsafe extern "C" fn(*mut *mut StTemplateInfo) -> c_int;
+type FnReleaseTemplateInfo = unsafe extern "C" fn(*mut StTemplateInfo);
+type FnGetLastUnlockId = unsafe extern "C" fn(*mut c_int) -> c_int;
+type FnGetVersion = unsafe extern "C" fn() -> *const c_char;
+
+struct StApi {
+    _handle: *mut c_void,
+    init_license: FnInitLicense,
+    auth_init: FnAuthInit,
+    auth_deinit: FnAuthDeinit,
+    set_gpu_priority: Option<FnSetGpuPriority>,
+    set_orientation: FnSetOrientation,
+    enroll: FnEnroll,
+    unlock: FnUnlock,
+    reset: FnReset,
+    delete_face: FnDeleteFace,
+    delete_all_face: FnDeleteAllFace,
+    get_template_info: FnGetTemplateInfo,
+    release_template_info: FnReleaseTemplateInfo,
+    get_last_unlock_id: FnGetLastUnlockId,
+    get_version: Option<FnGetVersion>,
+}
+
+unsafe impl Send for StApi {}
+
+unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
+    let ptr = unsafe { libc::dlsym(handle, name.as_ptr()) };
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute_copy(&ptr) })
+    }
+}
+
+impl StApi {
+    fn load() -> Option<Self> {
+        let mut handle = ptr::null_mut();
+        for path in LIB_SEARCH_PATHS {
+            let Ok(cpath) = CString::new(*path) else {
+                continue;
+            };
+            let h = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            if !h.is_null() {
+                logi!("loaded SenseTime HyperOS face engine: {path}");
+                handle = h;
+                break;
+            }
+        }
+        if handle.is_null() {
+            let err = unsafe {
+                let p = libc::dlerror();
+                if p.is_null() {
+                    "unknown".to_string()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            };
+            logw!("failed to dlopen libstfaceunlockocl.so: {err}");
+            return None;
+        }
+        unsafe {
+            Some(Self {
+                _handle: handle,
+                init_license: load_sym(handle, c"st_face_init_license")?,
+                auth_init: load_sym(handle, c"st_auth_init")?,
+                auth_deinit: load_sym(handle, c"st_auth_deinit")?,
+                set_gpu_priority: load_sym(handle, c"st_auth_set_gpu_priority"),
+                set_orientation: load_sym(handle, c"st_auth_set_face_orientation")?,
+                enroll: load_sym(handle, c"st_auth_enroll")?,
+                unlock: load_sym(handle, c"st_auth_unlock")?,
+                reset: load_sym(handle, c"st_auth_reset")?,
+                delete_face: load_sym(handle, c"st_auth_delete_face")?,
+                delete_all_face: load_sym(handle, c"st_auth_delete_all_face")?,
+                get_template_info: load_sym(handle, c"st_auth_get_template_info")?,
+                release_template_info: load_sym(handle, c"st_auth_release_template_info")?,
+                get_last_unlock_id: load_sym(handle, c"st_auth_get_last_unlock_id")?,
+                get_version: load_sym(handle, c"st_auth_get_version"),
+            })
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,41 +161,35 @@ enum ActiveMode {
 }
 
 struct EngineState {
+    api: Option<StApi>,
+    license_ok: bool,
+    initialized: bool,
     user_id: i32,
     storage_dir: PathBuf,
     authenticator_id: i64,
-    next_face_id: i32,
     features_mask: u32,
-    templates: Vec<FaceTemplate>,
     active_challenge: i64,
     mode: ActiveMode,
-    enroll_samples: Vec<[f32; DESC_LEN]>,
-    last_sample_at: Option<Instant>,
     enrolled_face_id: Option<i32>,
     auth_op_id: u64,
     auth_matched_id: Option<i32>,
-    auth_confirm_count: u32,
-    auth_last_candidate: i32,
 }
 
 impl Default for EngineState {
     fn default() -> Self {
         Self {
+            api: None,
+            license_ok: false,
+            initialized: false,
             user_id: 0,
-            storage_dir: PathBuf::from("/data/vendor/facedata"),
+            storage_dir: PathBuf::from("/data/vendor_de/0/facedata"),
             authenticator_id: 0,
-            next_face_id: 1,
             features_mask: 0,
-            templates: Vec::new(),
             active_challenge: 0,
             mode: ActiveMode::Idle,
-            enroll_samples: Vec::new(),
-            last_sample_at: None,
             enrolled_face_id: None,
             auth_op_id: 0,
             auth_matched_id: None,
-            auth_confirm_count: 0,
-            auth_last_candidate: 0,
         }
     }
 }
@@ -84,7 +201,8 @@ fn with_engine<R>(f: impl FnOnce(&mut EngineState) -> R) -> R {
     let state = guard.get_or_insert_with(|| {
         let mut s = EngineState::default();
         s.storage_dir = resolve_storage_dir(0);
-        s.load_from_disk();
+        s.load_meta();
+        s.ensure_st_init();
         s
     });
     f(state)
@@ -118,321 +236,170 @@ fn random_u64() -> u64 {
         | 1
 }
 
+/// Maps SenseTime `st_auth_enroll` / `st_auth_unlock` internal status codes
+/// to Android Face AcquiredInfo hint codes understood by ColorOS UI.
+fn map_st_status_to_hint(status: i32) -> u32 {
+    match status {
+        0 | 201 => HINT_GOOD,
+        202 => HINT_GOOD, // enroll needs more frames
+        1 => HINT_NOT_DETECTED,
+        2 => HINT_TOO_BRIGHT,
+        3 => HINT_TOO_DARK,
+        4 => HINT_BLURRY,
+        5 => HINT_TOO_CLOSE,
+        6 => HINT_TOO_FAR,
+        7 => HINT_FACE_TOO_HIGH,
+        8 => HINT_FACE_TOO_LOW,
+        9 => HINT_FACE_TOO_LEFT,
+        10 => HINT_FACE_TOO_RIGHT,
+        _ => HINT_NOT_DETECTED,
+    }
+}
+
 impl EngineState {
-    fn db_path(&self) -> PathBuf {
-        self.storage_dir.join("templates.bin")
+    fn meta_path(&self) -> PathBuf {
+        self.storage_dir.join("st_meta.bin")
     }
 
-    fn load_from_disk(&mut self) {
-        self.templates.clear();
-        let path = self.db_path();
-        let Ok(bytes) = fs::read(&path) else {
+    fn load_meta(&mut self) {
+        let Ok(bytes) = fs::read(self.meta_path()) else {
             return;
         };
-        if bytes.len() < 28 || &bytes[0..8] != MAGIC {
+        if bytes.len() < 20 || &bytes[0..8] != META_MAGIC {
             return;
         }
-        let ver = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if ver != STORAGE_VERSION {
-            return;
-        }
-        self.authenticator_id = i64::from_le_bytes(bytes[12..20].try_into().unwrap());
-        self.next_face_id = i32::from_le_bytes(bytes[20..24].try_into().unwrap()).max(1);
-        self.features_mask = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
-        if bytes.len() < 32 {
-            return;
-        }
-        let count = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
-        let mut pos = 32usize;
-        for _ in 0..count.min(16) {
-            if pos + 8 > bytes.len() {
-                break;
-            }
-            let id = i32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
-            let sample_count = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-            pos += 8;
-            let mut samples = Vec::with_capacity(sample_count.min(16));
-            for _ in 0..sample_count.min(16) {
-                if pos + DESC_LEN * 4 > bytes.len() {
-                    break;
-                }
-                let mut desc = [0f32; DESC_LEN];
-                for i in 0..DESC_LEN {
-                    desc[i] = f32::from_le_bytes(
-                        bytes[pos + i * 4..pos + i * 4 + 4].try_into().unwrap(),
-                    );
-                }
-                pos += DESC_LEN * 4;
-                samples.push(desc);
-            }
-            if !samples.is_empty() {
-                self.templates.push(FaceTemplate { id, samples });
-            }
-        }
-        logi!(
-            "engine loaded user={} faces={} auth_id={:#x}",
-            self.user_id,
-            self.templates.len(),
-            self.authenticator_id
-        );
+        self.authenticator_id = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        self.features_mask = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
     }
 
-    fn save_to_disk(&self) {
+    fn save_meta(&self) {
         let _ = fs::create_dir_all(&self.storage_dir);
-        let mut out = Vec::with_capacity(4096);
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&STORAGE_VERSION.to_le_bytes());
+        let mut out = Vec::with_capacity(20);
+        out.extend_from_slice(META_MAGIC);
         out.extend_from_slice(&self.authenticator_id.to_le_bytes());
-        out.extend_from_slice(&self.next_face_id.to_le_bytes());
         out.extend_from_slice(&self.features_mask.to_le_bytes());
-        out.extend_from_slice(&(self.templates.len() as u32).to_le_bytes());
-        for tpl in &self.templates {
-            out.extend_from_slice(&tpl.id.to_le_bytes());
-            out.extend_from_slice(&(tpl.samples.len() as u32).to_le_bytes());
-            for desc in &tpl.samples {
-                for &v in desc {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
-        let tmp = self.storage_dir.join("templates.bin.tmp");
-        let dst = self.db_path();
+        let tmp = self.storage_dir.join("st_meta.bin.tmp");
+        let dst = self.meta_path();
         if fs::write(&tmp, &out).is_ok() {
             let _ = fs::rename(&tmp, &dst);
         } else if let Err(e) = fs::write(&dst, &out) {
-            logw!("engine save failed path={}: {e}", Path::display(&dst));
+            logw!("engine save_meta failed path={}: {e}", Path::display(&dst));
         }
     }
-}
 
-/// Detects the face bounding box & centroid in a 640x480 NV12 frame.
-fn detect_face_roi(nv12: &[u8]) -> Result<(usize, usize, usize), u32> {
-    let y_size = WIDTH * HEIGHT;
-    let uv_size = y_size / 2;
-    if nv12.len() < y_size + uv_size {
-        return Err(HINT_NOT_DETECTED);
-    }
-    let y_plane = &nv12[..y_size];
-    let uv_plane = &nv12[y_size..y_size + uv_size];
-
-    // Scan central 60% portrait region (stride 4 for speed)
-    let x0 = WIDTH / 5;
-    let x1 = WIDTH - x0;
-    let y0 = HEIGHT / 6;
-    let y1 = HEIGHT - y0;
-
-    let mut luma_sum = 0u64;
-    let mut total_pts = 0u64;
-    let mut skin_pts = 0u64;
-    let mut skin_x_sum = 0u64;
-    let mut skin_y_sum = 0u64;
-    let mut min_sx = WIDTH;
-    let mut max_sx = 0usize;
-    let mut min_sy = HEIGHT;
-    let mut max_sy = 0usize;
-
-    let mut row = y0;
-    while row < y1 {
-        let uv_row = (row >> 1) * WIDTH;
-        let y_row = row * WIDTH;
-        let mut col = x0;
-        while col < x1 {
-            let yv = y_plane[y_row + col] as u64;
-            luma_sum += yv;
-            total_pts += 1;
-
-            let uv_idx = uv_row + (col & !1);
-            let cb = uv_plane[uv_idx];
-            let cr = uv_plane[uv_idx + 1];
-            // YCbCr skin cluster (tolerant across lighting conditions)
-            if yv > 24 && (70..=135).contains(&cb) && (126..=182).contains(&cr) {
-                skin_pts += 1;
-                skin_x_sum += col as u64;
-                skin_y_sum += row as u64;
-                if col < min_sx {
-                    min_sx = col;
-                }
-                if col > max_sx {
-                    max_sx = col;
-                }
-                if row < min_sy {
-                    min_sy = row;
-                }
-                if row > max_sy {
-                    max_sy = row;
+    fn ensure_st_init(&mut self) -> bool {
+        if self.api.is_none() {
+            self.api = StApi::load();
+        }
+        let Some(api) = self.api.as_ref() else {
+            return false;
+        };
+        if !self.license_ok {
+            if let Ok(lic) = CString::new(ST_LICENSE) {
+                let rc = unsafe { (api.init_license)(lic.as_ptr()) };
+                logi!("st_face_init_license rc={rc}");
+                if rc == 0 {
+                    self.license_ok = true;
+                } else {
+                    logw!("st_face_init_license failed rc={rc}");
+                    return false;
                 }
             }
-            col += 4;
         }
-        row += 4;
-    }
-
-    if total_pts == 0 {
-        return Err(HINT_NOT_DETECTED);
-    }
-    let mean_luma = luma_sum / total_pts;
-    if mean_luma < 14 {
-        return Err(HINT_TOO_DARK);
-    }
-    if mean_luma > 246 {
-        return Err(HINT_TOO_BRIGHT);
-    }
-
-    let skin_ratio = (skin_pts as f32) / (total_pts as f32);
-    if skin_ratio < 0.05 {
-        return Err(HINT_NOT_DETECTED);
-    }
-    if skin_ratio > 0.94 {
-        return Err(HINT_TOO_CLOSE);
-    }
-
-    let box_w = max_sx.saturating_sub(min_sx);
-    let box_h = max_sy.saturating_sub(min_sy);
-    if box_w < 64 || box_h < 64 {
-        return Err(HINT_TOO_FAR);
-    }
-
-    let cx = (skin_x_sum / skin_pts) as usize;
-    let cy = (skin_y_sum / skin_pts) as usize;
-    let half = ((box_w.max(box_h) * 5) / 8).clamp(80, 190);
-    Ok((cx, cy, half))
-}
-
-/// Extracts a 256-dim L2-normalized spatial HOG + local contrast descriptor
-/// from a centered crop `(cx, cy, half)` in the Y plane.
-fn extract_descriptor_at(y_plane: &[u8], cx: usize, cy: usize, half: usize) -> Result<[f32; DESC_LEN], u32> {
-    let half = half.clamp(70, 210);
-    let rx0 = cx.saturating_sub(half).min(WIDTH - 140);
-    let ry0 = cy.saturating_sub(half).min(HEIGHT - 140);
-    let rx1 = (rx0 + half * 2).min(WIDTH);
-    let ry1 = (ry0 + half * 2).min(HEIGHT);
-    let rw = rx1 - rx0;
-    let rh = ry1 - ry0;
-
-    // Resample ROI to 64x64 grayscale patch
-    const PATCH: usize = 64;
-    let mut patch = [0f32; PATCH * PATCH];
-    let mut p_sum = 0f32;
-    for py in 0..PATCH {
-        let sy = ry0 + (py * rh) / PATCH;
-        let y_row = sy * WIDTH;
-        for px in 0..PATCH {
-            let sx = rx0 + (px * rw) / PATCH;
-            let val = y_plane[y_row + sx] as f32;
-            patch[py * PATCH + px] = val;
-            p_sum += val;
-        }
-    }
-    let p_mean = p_sum / (PATCH * PATCH) as f32;
-    let mut var = 0f32;
-    for &v in &patch {
-        let d = v - p_mean;
-        var += d * d;
-    }
-    let std = (var / (PATCH * PATCH) as f32).sqrt();
-    if std < 10.0 {
-        return Err(HINT_BLURRY);
-    }
-    // Zero-mean, unit-variance illumination normalization
-    for v in &mut patch {
-        *v = (*v - p_mean) / std;
-    }
-
-    // Compute sharpness (edge energy) & 256-dim spatial HOG + cell intensity/contrast descriptor:
-    // - 4x4 spatial cells (16 cells) x 8 gradient orientation bins = 128 dims
-    // - 8x8 spatial cells (64 cells) x 2 (mean, std) = 128 dims
-    let mut desc = [0f32; DESC_LEN];
-    let mut edge_energy = 0f32;
-
-    // 1. 4x4 cells x 8-bin HOG (dims 0..128)
-    for y in 1..(PATCH - 1) {
-        let cy_cell = (y * 4) / PATCH;
-        for x in 1..(PATCH - 1) {
-            let cx_cell = (x * 4) / PATCH;
-            let gx = patch[y * PATCH + (x + 1)] - patch[y * PATCH + (x - 1)];
-            let gy = patch[(y + 1) * PATCH + x] - patch[(y - 1) * PATCH + x];
-            let mag = (gx * gx + gy * gy).sqrt();
-            edge_energy += mag;
-            let angle = gy.atan2(gx); // -pi..pi
-            let norm = (angle + std::f32::consts::PI) / (2.0 * std::f32::consts::PI);
-            let bin = ((norm * 8.0) as usize).min(7);
-            desc[(cy_cell * 4 + cx_cell) * 8 + bin] += mag;
-        }
-    }
-    let avg_edge = edge_energy / ((PATCH - 2) * (PATCH - 2)) as f32;
-    if avg_edge < 0.08 {
-        return Err(HINT_BLURRY);
-    }
-
-    // 2. 8x8 cells x (mean, std) (dims 128..256)
-    for cy_cell in 0..8 {
-        for cx_cell in 0..8 {
-            let mut s = 0f32;
-            for dy in 0..8 {
-                let py = cy_cell * 8 + dy;
-                for dx in 0..8 {
-                    let px = cx_cell * 8 + dx;
-                    s += patch[py * PATCH + px];
+        if !self.initialized {
+            let _ = fs::create_dir_all(&self.storage_dir);
+            let dir_str = self.storage_dir.to_string_lossy().into_owned();
+            if let Ok(cdir) = CString::new(dir_str.as_str()) {
+                if let Some(set_gpu) = api.set_gpu_priority {
+                    unsafe { set_gpu(1) };
+                }
+                let rc = unsafe { (api.auth_init)(cdir.as_ptr(), 0) };
+                let ver = api
+                    .get_version
+                    .and_then(|f| {
+                        let p = unsafe { f() };
+                        if p.is_null() {
+                            None
+                        } else {
+                            Some(unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() })
+                        }
+                    })
+                    .unwrap_or_default();
+                logi!("st_auth_init dir={dir_str} rc={rc} ver={ver}");
+                if rc == 0 {
+                    self.initialized = true;
+                    let _ = unsafe { (api.set_orientation)(ORIENTATION_PORTRAIT_FRONT) };
+                } else {
+                    logw!("st_auth_init failed rc={rc}");
+                    return false;
                 }
             }
-            let m = s / 64.0;
-            let mut v = 0f32;
-            for dy in 0..8 {
-                let py = cy_cell * 8 + dy;
-                for dx in 0..8 {
-                    let px = cx_cell * 8 + dx;
-                    let d = patch[py * PATCH + px] - m;
-                    v += d * d;
+        }
+        self.initialized
+    }
+
+    fn query_face_ids(&mut self) -> Vec<i32> {
+        if !self.ensure_st_init() {
+            return Vec::new();
+        }
+        let Some(api) = self.api.as_ref() else {
+            return Vec::new();
+        };
+        let mut info_ptr: *mut StTemplateInfo = ptr::null_mut();
+        let rc = unsafe { (api.get_template_info)(&mut info_ptr) };
+        if rc != 0 || info_ptr.is_null() {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        unsafe {
+            let info = &*info_ptr;
+            let count = info.face_count.clamp(0, 16) as usize;
+            if !info.face_infos.is_null() {
+                for i in 0..count {
+                    let entry = &*info.face_infos.add(i);
+                    // HyperOS FaceUnlockManager maps 0-based SenseTime face_id -> 1-based Android faceId
+                    ids.push(entry.face_id + 1);
                 }
             }
-            let base = 128 + (cy_cell * 8 + cx_cell) * 2;
-            desc[base] = m;
-            desc[base + 1] = (v / 64.0).sqrt();
+            (api.release_template_info)(info_ptr);
         }
+        ids
     }
-
-    // L2 normalize both halves equally so HOG and spatial appearance carry balanced weight
-    normalize_slice(&mut desc[..128]);
-    normalize_slice(&mut desc[128..]);
-    normalize_slice(&mut desc);
-    Ok(desc)
-}
-
-fn normalize_slice(v: &mut [f32]) {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 1e-6 {
-        for x in v.iter_mut() {
-            *x /= norm;
-        }
-    }
-}
-
-fn cosine_sim(a: &[f32; DESC_LEN], b: &[f32; DESC_LEN]) -> f32 {
-    let mut dot = 0f32;
-    for i in 0..DESC_LEN {
-        dot += a[i] * b[i];
-    }
-    dot
 }
 
 pub fn init() -> bool {
     with_engine(|s| {
+        let ok = s.ensure_st_init();
+        let ids = s.query_face_ids();
+        if !ids.is_empty() && s.authenticator_id == 0 {
+            s.authenticator_id = (random_u64() & 0x7fff_ffff_ffff_ffff) as i64;
+            s.save_meta();
+        }
         logi!(
-            "built-in 2D face engine ready user={} faces={}",
+            "SenseTime HyperOS face engine ready={ok} user={} faces={:?}",
             s.user_id,
-            s.templates.len()
+            ids
         );
-    });
-    true
+        ok
+    })
 }
 
 pub fn set_active_user(user_id: i32) -> bool {
     with_engine(|s| {
+        if s.user_id == user_id && s.initialized {
+            return true;
+        }
+        if s.initialized {
+            if let Some(api) = s.api.as_ref() {
+                let _ = unsafe { (api.auth_deinit)() };
+            }
+            s.initialized = false;
+        }
         s.user_id = user_id;
         s.storage_dir = resolve_storage_dir(user_id);
-        s.load_from_disk();
-    });
-    true
+        s.load_meta();
+        s.ensure_st_init()
+    })
 }
 
 pub fn generate_challenge() -> i64 {
@@ -451,23 +418,35 @@ pub fn revoke_challenge(challenge: i64) -> i64 {
 }
 
 pub fn enumerate_enrollments() -> Vec<i32> {
-    with_engine(|s| s.templates.iter().map(|t| t.id).collect())
+    with_engine(|s| s.query_face_ids())
 }
 
 pub fn enrolled_count() -> i32 {
-    with_engine(|s| s.templates.len() as i32)
+    with_engine(|s| s.query_face_ids().len() as i32)
 }
 
 pub fn remove_enrollments(ids: &[i32]) -> bool {
     with_engine(|s| {
-        if ids.is_empty() {
+        if ids.is_empty() || !s.ensure_st_init() {
             return true;
         }
-        s.templates.retain(|t| !ids.contains(&t.id));
-        if s.templates.is_empty() {
-            s.authenticator_id = 0;
+        let Some(api) = s.api.as_ref() else {
+            return false;
+        };
+        for &id in ids {
+            if id <= 0 {
+                let rc = unsafe { (api.delete_all_face)() };
+                logi!("st_auth_delete_all_face rc={rc}");
+            } else {
+                let st_id = id - 1;
+                let rc = unsafe { (api.delete_face)(st_id) };
+                logi!("st_auth_delete_face st_id={st_id} rc={rc}");
+            }
         }
-        s.save_to_disk();
+        if s.query_face_ids().is_empty() {
+            s.authenticator_id = 0;
+            s.save_meta();
+        }
         true
     })
 }
@@ -483,16 +462,20 @@ pub fn set_feature_bit(bit: u32, enabled: bool) -> bool {
         } else {
             s.features_mask &= !(1u32 << bit);
         }
-        s.save_to_disk();
+        s.save_meta();
         true
     })
 }
 
 pub fn authenticator_id() -> i64 {
     with_engine(|s| {
-        if s.templates.is_empty() {
+        if s.query_face_ids().is_empty() {
             0
         } else {
+            if s.authenticator_id == 0 {
+                s.authenticator_id = (random_u64() & 0x7fff_ffff_ffff_ffff) as i64;
+                s.save_meta();
+            }
             s.authenticator_id
         }
     })
@@ -500,11 +483,11 @@ pub fn authenticator_id() -> i64 {
 
 pub fn invalidate_authenticator_id() -> i64 {
     with_engine(|s| {
-        if s.templates.is_empty() {
+        if s.query_face_ids().is_empty() {
             s.authenticator_id = 0;
         } else {
             s.authenticator_id = (random_u64() & 0x7fff_ffff_ffff_ffff) as i64;
-            s.save_to_disk();
+            s.save_meta();
         }
         s.authenticator_id
     })
@@ -512,11 +495,16 @@ pub fn invalidate_authenticator_id() -> i64 {
 
 pub fn enroll_start() -> bool {
     with_engine(|s| {
+        if !s.ensure_st_init() {
+            return false;
+        }
+        if let Some(api) = s.api.as_ref() {
+            let _ = unsafe { (api.reset)() };
+            let _ = unsafe { (api.set_orientation)(ORIENTATION_PORTRAIT_FRONT) };
+        }
         s.mode = ActiveMode::Enrolling;
-        s.enroll_samples.clear();
-        s.last_sample_at = None;
         s.enrolled_face_id = None;
-        logi!("engine enroll_start");
+        logi!("SenseTime enroll_start");
         true
     })
 }
@@ -524,24 +512,30 @@ pub fn enroll_start() -> bool {
 pub fn enroll_end() -> Option<i32> {
     with_engine(|s| {
         s.mode = ActiveMode::Idle;
-        let id = s.enrolled_face_id.take();
-        s.enroll_samples.clear();
-        id
+        if let Some(api) = s.api.as_ref() {
+            let _ = unsafe { (api.reset)() };
+        }
+        s.enrolled_face_id.take()
     })
 }
 
 pub fn authenticate_start(op_id: u64) -> bool {
     with_engine(|s| {
-        if s.templates.is_empty() {
-            logw!("engine authenticate_start: no enrolled faces");
+        if !s.ensure_st_init() {
             return false;
+        }
+        if s.query_face_ids().is_empty() {
+            logw!("SenseTime authenticate_start: no enrolled faces");
+            return false;
+        }
+        if let Some(api) = s.api.as_ref() {
+            let _ = unsafe { (api.reset)() };
+            let _ = unsafe { (api.set_orientation)(ORIENTATION_PORTRAIT_FRONT) };
         }
         s.mode = ActiveMode::Authenticating;
         s.auth_op_id = op_id;
         s.auth_matched_id = None;
-        s.auth_confirm_count = 0;
-        s.auth_last_candidate = 0;
-        logi!("engine authenticate_start op_id={op_id}");
+        logi!("SenseTime authenticate_start op_id={op_id}");
         true
     })
 }
@@ -549,119 +543,71 @@ pub fn authenticate_start(op_id: u64) -> bool {
 pub fn authenticate_end() -> Option<(i32, i64, i64, u64)> {
     with_engine(|s| {
         s.mode = ActiveMode::Idle;
+        if let Some(api) = s.api.as_ref() {
+            let _ = unsafe { (api.reset)() };
+        }
         let id = s.auth_matched_id.take()?;
         Some((id, s.user_id as i64, s.authenticator_id, s.auth_op_id))
     })
 }
 
-/// Processes a non-secure 640x480 NV12 frame.
+/// Processes a non-secure 640x480 NV12 frame using HyperOS's SenseTime GPU engine.
 /// Returns `(finished: bool, hint_code: u32)`.
 pub fn process_frame(nv12: &[u8]) -> (bool, u32) {
-    let (cx, cy, half) = match detect_face_roi(nv12) {
-        Ok(roi) => roi,
-        Err(hint) => return (false, hint),
+    let expected = (WIDTH * HEIGHT * 3 / 2) as usize;
+    if nv12.len() < expected {
+        return (false, HINT_NOT_DETECTED);
+    }
+    let img = StImage {
+        data: nv12.as_ptr(),
+        pixel_format: PIXEL_FORMAT_NV12,
+        width: WIDTH,
+        height: HEIGHT,
+        stride: WIDTH,
     };
-    let y_plane = &nv12[..(WIDTH * HEIGHT)];
 
-    let mode = with_engine(|s| s.mode);
-    match mode {
-        ActiveMode::Enrolling => {
-            let desc = match extract_descriptor_at(y_plane, cx, cy, half) {
-                Ok(d) => d,
-                Err(hint) => return (false, hint),
-            };
-            with_engine(|s| {
-                if s.mode != ActiveMode::Enrolling {
-                    return (false, HINT_NOT_DETECTED);
-                }
-                let now = Instant::now();
-                if let Some(prev) = s.last_sample_at {
-                    if now.duration_since(prev).as_millis() < ENROLL_MIN_INTERVAL_MS {
-                        return (false, HINT_GOOD);
-                    }
-                }
-                s.enroll_samples.push(desc);
-                s.last_sample_at = Some(now);
-                logi!(
-                    "engine enroll sample {}/{}",
-                    s.enroll_samples.len(),
-                    ENROLL_SAMPLES
-                );
-                if s.enroll_samples.len() >= ENROLL_SAMPLES {
-                    let face_id = s.next_face_id;
-                    s.next_face_id += 1;
+    with_engine(|s| {
+        if !s.initialized {
+            return (false, HINT_NOT_DETECTED);
+        }
+        let Some(api) = s.api.as_ref() else {
+            return (false, HINT_NOT_DETECTED);
+        };
+        match s.mode {
+            ActiveMode::Enrolling => {
+                let mut st_face_id: c_int = 0;
+                let rc = unsafe { (api.enroll)(&img, 0, &mut st_face_id) };
+                if rc == 0 || rc == 201 {
+                    let android_id = st_face_id + 1;
                     if s.authenticator_id == 0 {
                         s.authenticator_id = (random_u64() & 0x7fff_ffff_ffff_ffff) as i64;
+                        s.save_meta();
                     }
-                    let samples = std::mem::take(&mut s.enroll_samples);
-                    s.templates.push(FaceTemplate { id: face_id, samples });
-                    s.enrolled_face_id = Some(face_id);
-                    s.save_to_disk();
-                    logi!("engine enroll complete face_id={face_id}");
+                    s.enrolled_face_id = Some(android_id);
+                    logi!("SenseTime enroll complete face_id={android_id} rc={rc}");
                     (true, HINT_GOOD)
                 } else {
-                    (false, HINT_GOOD)
-                }
-            })
-        }
-        ActiveMode::Authenticating => {
-            // Multi-scale & multi-offset matching (~1.5ms total) so slight head
-            // tilt, viewing angle, or distance shifts match on the first frame.
-            let shift = (half / 8).max(12);
-            let candidates = [
-                (cx, cy, half),
-                (cx, cy, (half * 85) / 100),
-                (cx, cy, (half * 118) / 100),
-                (cx, cy.saturating_sub(shift), half),
-                (cx, (cy + shift).min(HEIGHT - 1), half),
-            ];
-            let mut descs = Vec::with_capacity(candidates.len());
-            let mut last_err = HINT_BLURRY;
-            for &(ccx, ccy, chalf) in &candidates {
-                match extract_descriptor_at(y_plane, ccx, ccy, chalf) {
-                    Ok(d) => descs.push(d),
-                    Err(e) => last_err = e,
+                    (false, map_st_status_to_hint(rc))
                 }
             }
-            if descs.is_empty() {
-                return (false, last_err);
-            }
-            with_engine(|s| {
-                if s.mode != ActiveMode::Authenticating {
-                    return (false, HINT_NOT_DETECTED);
-                }
-                let mut best_id = 0i32;
-                let mut best_score = 0f32;
-                for desc in &descs {
-                    for tpl in &s.templates {
-                        for sample in &tpl.samples {
-                            let sim = cosine_sim(desc, sample);
-                            if sim > best_score {
-                                best_score = sim;
-                                best_id = tpl.id;
-                            }
-                        }
-                    }
-                }
-                if best_id != 0 && best_score >= AUTH_MATCH_THRESHOLD {
-                    if s.auth_last_candidate == best_id {
-                        s.auth_confirm_count += 1;
+            ActiveMode::Authenticating => {
+                let rc = unsafe { (api.unlock)(&img, 0, ptr::null_mut(), 0) };
+                if rc == 0 || rc == 201 {
+                    let mut st_id: c_int = 0;
+                    let id_rc = unsafe { (api.get_last_unlock_id)(&mut st_id) };
+                    let android_id = if id_rc == 0 && st_id >= 0 {
+                        st_id + 1
                     } else {
-                        s.auth_last_candidate = best_id;
-                        s.auth_confirm_count = 1;
-                    }
-                    if s.auth_confirm_count >= AUTH_CONFIRM_FRAMES {
-                        s.auth_matched_id = Some(best_id);
-                        logi!("engine auth matched face_id={best_id} score={best_score:.3}");
-                        return (true, HINT_GOOD);
-                    }
-                    (false, HINT_GOOD)
+                        1
+                    };
+                    s.auth_matched_id = Some(android_id);
+                    logi!("SenseTime auth matched face_id={android_id} rc={rc}");
+                    (true, HINT_GOOD)
                 } else {
-                    s.auth_confirm_count = 0;
-                    (false, HINT_NOT_DETECTED)
+                    (false, map_st_status_to_hint(rc))
                 }
-            })
+            }
+            ActiveMode::Idle => (false, HINT_NOT_DETECTED),
         }
-        ActiveMode::Idle => (false, HINT_NOT_DETECTED),
-    }
+    })
 }
