@@ -7,10 +7,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
 const DESC_LEN: usize = 256;
-const ENROLL_SAMPLES: usize = 5;
-const ENROLL_MIN_INTERVAL_MS: u128 = 550;
-const AUTH_MATCH_THRESHOLD: f32 = 0.72;
-const AUTH_CONFIRM_FRAMES: u32 = 2;
+const ENROLL_SAMPLES: usize = 3;
+const ENROLL_MIN_INTERVAL_MS: u128 = 200;
+const AUTH_MATCH_THRESHOLD: f32 = 0.62;
+const AUTH_CONFIRM_FRAMES: u32 = 1;
 
 const MAGIC: &[u8; 8] = b"MIFACE2D";
 const STORAGE_VERSION: u32 = 1;

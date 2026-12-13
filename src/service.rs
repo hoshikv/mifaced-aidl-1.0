@@ -281,7 +281,7 @@ fn run_enroll(
                     notify_enroll_progress(&callback, 0, progress_remaining);
                 } else if progress_remaining > 1 {
                     let elapsed = now.duration_since(first_frame_at.unwrap());
-                    let due = Duration::from_millis(700 * (5 - progress_remaining) as u64);
+                    let due = Duration::from_millis(220 * (5 - progress_remaining) as u64);
                     if elapsed >= due {
                         progress_remaining -= 1;
                         notify_enroll_progress(&callback, 0, progress_remaining);
@@ -311,7 +311,7 @@ fn run_enroll(
         && enrollment_id != unlock::AUTHENTICATE_END_FAIL as i32;
     if success {
         notify_enroll_progress(&callback, enrollment_id, 0);
-        let hold_deadline = Instant::now() + Duration::from_millis(3800);
+        let hold_deadline = Instant::now() + Duration::from_millis(600);
         while Instant::now() < hold_deadline && camera::camera_error() == 0 {
             if !camera::wait_frame(hold_deadline) {
                 break;
@@ -362,6 +362,8 @@ fn run_authenticate(
     };
     let deadline = Instant::now() + AUTHENTICATE_TIMEOUT;
     let mut timed_out = false;
+    let mut last_hint: Option<u32> = None;
+    let mut last_hint_at = Instant::now() - Duration::from_secs(1);
     while !cancel.load(Ordering::SeqCst) && camera::camera_error() == 0 {
         if !camera::wait_frame(deadline) {
             timed_out = true;
@@ -377,9 +379,14 @@ fn run_authenticate(
         camera.delete_image(image);
         if let Some((status, info)) = result {
             if status == unlock::FRAME_PROCESSING {
-                let frame = authentication_frame(info);
-                if let Err(e) = callback.r#onAuthenticationFrame(&frame) {
-                    logw!("onAuthenticationFrame callback failed: {e:?}");
+                let now = Instant::now();
+                if last_hint != Some(info) || now.duration_since(last_hint_at) >= Duration::from_millis(200) {
+                    last_hint = Some(info);
+                    last_hint_at = now;
+                    let frame = authentication_frame(info);
+                    if let Err(e) = callback.r#onAuthenticationFrame(&frame) {
+                        logw!("onAuthenticationFrame callback failed: {e:?}");
+                    }
                 }
             } else if status == unlock::FRAME_FINISHED {
                 break;
@@ -388,7 +395,8 @@ fn run_authenticate(
     }
     let (end_code, enrollment_id, token) = unlock::authenticate_end();
     let camera_error = camera::camera_error();
-    drop(camera);
+    // Notify the framework BEFORE closing the Camera2 session so lockscreen
+    // unlocks immediately instead of blocking 400-800ms on ACameraDevice_close.
     if camera_error != 0 {
         notify_error(&callback, Error::HW_UNAVAILABLE, 0);
     } else if cancel.load(Ordering::SeqCst) {
@@ -406,6 +414,7 @@ fn run_authenticate(
     } else if let Err(e) = callback.r#onAuthenticationFailed() {
         logw!("onAuthenticationFailed callback failed: {e:?}");
     }
+    drop(camera);
     restore_shared(&state);
 }
 
