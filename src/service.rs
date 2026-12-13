@@ -237,6 +237,45 @@ fn authentication_frame(info: u32) -> AuthenticationFrame {
     }
 }
 
+static PREVIEW_HOLD: Mutex<Option<(Arc<AtomicBool>, thread::JoinHandle<()>)>> = Mutex::new(None);
+
+fn stop_preview_hold() {
+    let prev = PREVIEW_HOLD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some((stop, handle)) = prev {
+        stop.store(true, Ordering::SeqCst);
+        camera::wake();
+        let _ = handle.join();
+    }
+}
+
+fn start_preview_hold(camera: camera::Camera) {
+    stop_preview_hold();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    if let Ok(handle) = thread::Builder::new()
+        .name("face-preview-hold".into())
+        .spawn(move || {
+            let hold_deadline = Instant::now() + Duration::from_millis(2500);
+            while Instant::now() < hold_deadline
+                && !stop_bg.load(Ordering::SeqCst)
+                && camera::camera_error() == 0
+            {
+                let wake = (Instant::now() + Duration::from_millis(50)).min(hold_deadline);
+                let _ = camera::wait_frame(wake);
+                while let Some(img) = camera.acquire_latest() {
+                    camera.delete_image(img);
+                }
+            }
+            drop(camera);
+        })
+    {
+        *PREVIEW_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some((stop, handle));
+    }
+}
+
 fn run_enroll(
     callback: Strong<dyn Cb>,
     state: Arc<Mutex<SessionState>>,
@@ -364,12 +403,13 @@ fn run_enroll(
         && !cancel.load(Ordering::SeqCst)
         && enrollment_id != unlock::AUTHENTICATE_END_FAIL as i32;
     if success {
-        // Release camera and reset HAL state BEFORE reporting enroll completion so
-        // follow-up revokeChallenge / getAuthenticatorId / authenticate calls from
-        // BiometricScheduler never hit VENDOR_STATE_MACHINE_ERROR or camera-busy.
-        drop(camera);
+        // Reset HAL state BEFORE reporting enroll completion so follow-up
+        // revokeChallenge / InvalidationRequester / authenticate never hit state errors,
+        // while keeping the preview camera live in a cancellable background thread
+        // during ColorOS FaceEnrollNewActivity's ~2s completion animation.
         restore_shared(&state);
         notify_enroll_progress(&callback, enrollment_id, 0);
+        start_preview_hold(camera);
         return;
     }
     if camera_error != 0 {
@@ -521,6 +561,7 @@ impl SessionTrait for Session {
         preview_surface: Option<&NativeHandle>,
     ) -> binder::Result<Strong<dyn CancellationTrait>> {
         logi!("Try enroll");
+        stop_preview_hold();
         let cancel = Arc::new(AtomicBool::new(false));
         if !self.begin("enroll") {
             self.on_error(Error::VENDOR, VENDOR_STATE_MACHINE_ERROR);
@@ -562,6 +603,7 @@ impl SessionTrait for Session {
         operation_id: i64,
     ) -> binder::Result<Strong<dyn CancellationTrait>> {
         logi!("authenticate operation={operation_id}");
+        stop_preview_hold();
         let cancel = Arc::new(AtomicBool::new(false));
         if !self.begin("authenticate") {
             self.on_error(Error::VENDOR, VENDOR_STATE_MACHINE_ERROR);
@@ -734,6 +776,7 @@ impl SessionTrait for Session {
     }
 
     fn r#close(&self) -> binder::Result<()> {
+        stop_preview_hold();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *state = SessionState::Closed;
         drop(state);
