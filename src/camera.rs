@@ -185,6 +185,7 @@ struct ImageListener {
 }
 
 static API: OnceLock<Option<Api>> = OnceLock::new();
+static FRONT_CAMERA_ID: OnceLock<CString> = OnceLock::new();
 static CAMERA_ERROR: AtomicI32 = AtomicI32::new(0);
 static CAMERA_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static FRAME_GENERATION: Mutex<u64> = Mutex::new(0);
@@ -583,38 +584,44 @@ impl Camera {
         if self.manager.is_null() {
             camera_fail!("manager_create");
         }
-        let mut list = ptr::null_mut();
-        if (api.get_camera_id_list)(self.manager, &mut list) != CAMERA_OK || list.is_null() {
-            camera_fail!("get_camera_id_list");
-        }
-        let mut front = None;
-        for index in 0..(*list).num_cameras.max(0) as usize {
-            let id = *(*list).camera_ids.add(index);
-            if id.is_null() {
-                continue;
+        let id = if let Some(cached) = FRONT_CAMERA_ID.get() {
+            cached.clone()
+        } else {
+            let mut list = ptr::null_mut();
+            if (api.get_camera_id_list)(self.manager, &mut list) != CAMERA_OK || list.is_null() {
+                camera_fail!("get_camera_id_list");
             }
-            let mut metadata = ptr::null_mut();
-            if (api.get_characteristics)(self.manager, id, &mut metadata) != CAMERA_OK {
-                continue;
-            }
-            if !metadata.is_null() {
-                let mut entry: MetadataEntry = std::mem::zeroed();
-                if (api.get_const_entry)(metadata, LENS_FACING, &mut entry) == CAMERA_OK
-                    && entry.count > 0
-                    && !entry.data.is_null()
-                    && *(entry.data as *const i32) == LENS_FACING_FRONT
-                {
-                    front = Some(CStr::from_ptr(id).to_owned());
+            let mut front = None;
+            for index in 0..(*list).num_cameras.max(0) as usize {
+                let id = *(*list).camera_ids.add(index);
+                if id.is_null() {
+                    continue;
                 }
-                (api.metadata_free)(metadata);
+                let mut metadata = ptr::null_mut();
+                if (api.get_characteristics)(self.manager, id, &mut metadata) != CAMERA_OK {
+                    continue;
+                }
+                if !metadata.is_null() {
+                    let mut entry: MetadataEntry = std::mem::zeroed();
+                    if (api.get_const_entry)(metadata, LENS_FACING, &mut entry) == CAMERA_OK
+                        && entry.count > 0
+                        && !entry.data.is_null()
+                        && *(entry.data as *const i32) == LENS_FACING_FRONT
+                    {
+                        front = Some(CStr::from_ptr(id).to_owned());
+                    }
+                    (api.metadata_free)(metadata);
+                }
+                if front.is_some() {
+                    break;
+                }
             }
-            if front.is_some() {
-                break;
-            }
-        }
-        (api.delete_camera_id_list)(list);
-        let Some(id) = front else {
-            camera_fail!("front camera not found");
+            (api.delete_camera_id_list)(list);
+            let Some(found) = front else {
+                camera_fail!("front camera not found");
+            };
+            let _ = FRONT_CAMERA_ID.set(found.clone());
+            found
         };
 
         let callbacks = DeviceCallbacks {

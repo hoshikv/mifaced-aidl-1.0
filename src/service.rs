@@ -281,7 +281,7 @@ fn run_enroll(
                     notify_enroll_progress(&callback, 0, progress_remaining);
                 } else if progress_remaining > 1 {
                     let elapsed = now.duration_since(first_frame_at.unwrap());
-                    let due = Duration::from_millis(220 * (5 - progress_remaining) as u64);
+                    let due = Duration::from_millis(350 * (5 - progress_remaining) as u64);
                     if elapsed >= due {
                         progress_remaining -= 1;
                         notify_enroll_progress(&callback, 0, progress_remaining);
@@ -311,8 +311,13 @@ fn run_enroll(
         && enrollment_id != unlock::AUTHENTICATE_END_FAIL as i32;
     if success {
         notify_enroll_progress(&callback, enrollment_id, 0);
-        let hold_deadline = Instant::now() + Duration::from_millis(600);
-        while Instant::now() < hold_deadline && camera::camera_error() == 0 {
+        // Keep preview camera alive while ColorOS FaceEnrollNewActivity plays
+        // its completion animation (exits early if canceled or closed).
+        let hold_deadline = Instant::now() + Duration::from_millis(3800);
+        while Instant::now() < hold_deadline
+            && !cancel.load(Ordering::SeqCst)
+            && camera::camera_error() == 0
+        {
             if !camera::wait_frame(hold_deadline) {
                 break;
             }

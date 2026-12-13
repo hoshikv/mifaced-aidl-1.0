@@ -7,9 +7,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
 const DESC_LEN: usize = 256;
-const ENROLL_SAMPLES: usize = 3;
-const ENROLL_MIN_INTERVAL_MS: u128 = 200;
-const AUTH_MATCH_THRESHOLD: f32 = 0.62;
+const ENROLL_SAMPLES: usize = 5;
+const ENROLL_MIN_INTERVAL_MS: u128 = 320;
+const AUTH_MATCH_THRESHOLD: f32 = 0.55;
 const AUTH_CONFIRM_FRAMES: u32 = 1;
 
 const MAGIC: &[u8; 8] = b"MIFACE2D";
@@ -274,18 +274,18 @@ fn extract_face_descriptor(nv12: &[u8]) -> Result<[f32; DESC_LEN], u32> {
         return Err(HINT_NOT_DETECTED);
     }
     let mean_luma = luma_sum / total_pts;
-    if mean_luma < 24 {
+    if mean_luma < 14 {
         return Err(HINT_TOO_DARK);
     }
-    if mean_luma > 242 {
+    if mean_luma > 246 {
         return Err(HINT_TOO_BRIGHT);
     }
 
     let skin_ratio = (skin_pts as f32) / (total_pts as f32);
-    if skin_ratio < 0.08 {
+    if skin_ratio < 0.05 {
         return Err(HINT_NOT_DETECTED);
     }
-    if skin_ratio > 0.92 {
+    if skin_ratio > 0.94 {
         return Err(HINT_TOO_CLOSE);
     }
 
