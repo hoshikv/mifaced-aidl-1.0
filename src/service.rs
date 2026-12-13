@@ -310,23 +310,12 @@ fn run_enroll(
         && !cancel.load(Ordering::SeqCst)
         && enrollment_id != unlock::AUTHENTICATE_END_FAIL as i32;
     if success {
-        notify_enroll_progress(&callback, enrollment_id, 0);
-        // Keep preview camera alive while ColorOS FaceEnrollNewActivity plays
-        // its completion animation (exits early if canceled or closed).
-        let hold_deadline = Instant::now() + Duration::from_millis(3800);
-        while Instant::now() < hold_deadline
-            && !cancel.load(Ordering::SeqCst)
-            && camera::camera_error() == 0
-        {
-            if !camera::wait_frame(hold_deadline) {
-                break;
-            }
-            while let Some(image) = camera.acquire_latest() {
-                camera.delete_image(image);
-            }
-        }
+        // Release camera and reset HAL state BEFORE reporting enroll completion so
+        // follow-up revokeChallenge / getAuthenticatorId / authenticate calls from
+        // BiometricScheduler never hit VENDOR_STATE_MACHINE_ERROR or camera-busy.
         drop(camera);
         restore_shared(&state);
+        notify_enroll_progress(&callback, enrollment_id, 0);
         return;
     }
     if camera_error != 0 {
