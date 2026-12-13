@@ -661,8 +661,8 @@ impl Camera {
             (api.set_entry_i32)(self.request, tag, 1, &mode);
         }
 
-        // Allow lower min FPS (10..30) so front camera AE can extend hardware exposure in low light,
-        // and gently bias AE exposure compensation (+2) during lockscreen auth.
+        // Allow lower min FPS (10..30) so front camera AE can extend exposure in dark rooms,
+        // and bias AE exposure compensation slightly brighter during lockscreen auth.
         let fps_range: [i32; 2] = [10, 30];
         let _ = (api.set_entry_i32)(
             self.request,
