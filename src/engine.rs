@@ -174,7 +174,6 @@ struct EngineState {
     auth_op_id: u64,
     auth_matched_id: Option<i32>,
     auth_frame_count: u32,
-    luma_buf: Vec<u8>,
 }
 
 impl Default for EngineState {
@@ -193,7 +192,6 @@ impl Default for EngineState {
             auth_op_id: 0,
             auth_matched_id: None,
             auth_frame_count: 0,
-            luma_buf: Vec::new(),
         }
     }
 }
@@ -598,64 +596,18 @@ pub fn process_frame(nv12: &[u8]) -> (bool, u32) {
             ActiveMode::Authenticating => {
                 s.auth_frame_count = s.auth_frame_count.saturating_add(1);
                 let y_len = (WIDTH * HEIGHT) as usize;
-                let mut hist = [0u32; 256];
                 let mut sum: u64 = 0;
-                let mut cnt: u32 = 0;
+                let mut cnt: u64 = 0;
                 let mut idx = 0usize;
                 while idx < y_len {
-                    let v = nv12[idx];
-                    hist[v as usize] += 1;
-                    sum += v as u64;
+                    sum += nv12[idx] as u64;
                     cnt += 1;
-                    idx += 16;
+                    idx += 32;
                 }
-                let avg_y = (sum / (cnt.max(1) as u64)) as u32;
-                let (auth_img, boosted) = if avg_y > 0 && avg_y < 60 {
-                    // Find ~p5 black floor and ~p98 highlight from sampled histogram
-                    let lo_target = cnt / 20;
-                    let hi_target = cnt - (cnt / 50).max(1);
-                    let mut acc = 0u32;
-                    let mut p5 = 0u8;
-                    let mut p98 = 255u8;
-                    let mut got_lo = false;
-                    for (val, &c) in hist.iter().enumerate() {
-                        acc += c;
-                        if !got_lo && acc >= lo_target {
-                            p5 = val as u8;
-                            got_lo = true;
-                        }
-                        if acc >= hi_target {
-                            p98 = val as u8;
-                            break;
-                        }
-                    }
-                    let span = (p98 as i32 - p5 as i32).max(12) as f32;
-                    let gamma = if avg_y < 22 { 0.62f32 } else { 0.78f32 };
-                    let mut lut = [0u8; 256];
-                    for (i, out) in lut.iter_mut().enumerate() {
-                        let norm = ((i as f32 - p5 as f32) / span).clamp(0.0, 1.0);
-                        let lifted = 12.0 + norm.powf(gamma) * 218.0;
-                        *out = lifted.clamp(0.0, 255.0) as u8;
-                    }
-                    s.luma_buf.resize(expected, 128);
-                    for i in 0..y_len {
-                        s.luma_buf[i] = lut[nv12[i] as usize];
-                    }
-                    s.luma_buf[y_len..expected].copy_from_slice(&nv12[y_len..expected]);
-                    (
-                        StImage {
-                            data: s.luma_buf.as_ptr(),
-                            pixel_format: PIXEL_FORMAT_NV12,
-                            width: WIDTH,
-                            height: HEIGHT,
-                            stride: WIDTH,
-                        },
-                        true,
-                    )
-                } else {
-                    (img, false)
-                };
-                let rc = unsafe { (api.unlock)(&auth_img, 0, ptr::null_mut(), 0) };
+                let avg_y = (sum / cnt.max(1)) as u32;
+                // Always pass raw untouched NV12 to SenseTime; synthetic LUT stretching
+                // breaks SenseTime's liveness/anti-spoofing model (rc=-8).
+                let rc = unsafe { (api.unlock)(&img, 0, ptr::null_mut(), 0) };
                 if rc == 0 || rc == 201 {
                     let mut st_id: c_int = 0;
                     let id_rc = unsafe { (api.get_last_unlock_id)(&mut st_id) };
@@ -665,11 +617,14 @@ pub fn process_frame(nv12: &[u8]) -> (bool, u32) {
                         1
                     };
                     s.auth_matched_id = Some(android_id);
-                    logi!("SenseTime auth matched face_id={android_id} rc={rc} avg_y={avg_y} boosted={boosted}");
+                    logi!("SenseTime auth matched face_id={android_id} rc={rc} avg_y={avg_y}");
                     (true, HINT_GOOD)
                 } else {
                     if s.auth_frame_count == 1 || s.auth_frame_count % 8 == 0 {
-                        logi!("SenseTime auth frame={} rc={rc} avg_y={avg_y} boosted={boosted}", s.auth_frame_count);
+                        logi!(
+                            "SenseTime auth frame={} rc={rc} avg_y={avg_y}",
+                            s.auth_frame_count
+                        );
                     }
                     let hint = if avg_y < 16 {
                         HINT_TOO_DARK
