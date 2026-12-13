@@ -336,7 +336,7 @@ fn run_enroll(
             let mut rem = progress_remaining.min(4);
             while rem >= 1 && !cancel.load(Ordering::SeqCst) && camera::camera_error() == 0 {
                 notify_enroll_progress(&callback, 0, rem);
-                let step_deadline = Instant::now() + Duration::from_millis(160);
+                let step_deadline = Instant::now() + Duration::from_millis(320);
                 while Instant::now() < step_deadline
                     && !cancel.load(Ordering::SeqCst)
                     && camera::camera_error() == 0
