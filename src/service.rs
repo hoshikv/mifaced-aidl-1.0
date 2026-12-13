@@ -192,9 +192,19 @@ fn notify_enroll_progress(callback: &Strong<dyn Cb>, enrollment_id: i32, remaini
 }
 
 fn base_frame(info: u32) -> BaseFrame {
+    let acquired = match info {
+        2 => AcquiredInfo::TOO_BRIGHT,
+        3 => AcquiredInfo::TOO_DARK,
+        11 => AcquiredInfo::NOT_DETECTED,
+        _ => AcquiredInfo::VENDOR,
+    };
     BaseFrame {
-        acquiredInfo: AcquiredInfo::VENDOR,
-        vendorCode: info as i32,
+        acquiredInfo: acquired,
+        vendorCode: if acquired == AcquiredInfo::VENDOR {
+            info as i32
+        } else {
+            0
+        },
         pan: 0.0,
         tilt: 0.0,
         distance: 0.0,

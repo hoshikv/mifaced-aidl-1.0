@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 const CAMERA_OK: i32 = 0;
 const CAMERA_DISCONNECTED: i32 = -0x271a;
 const TEMPLATE_PREVIEW: u32 = 1;
+const CONTROL_AE_EXPOSURE_COMPENSATION: u32 = 0x10001;
+const CONTROL_AE_TARGET_FPS_RANGE: u32 = 0x10005;
 const LENS_FACING: u32 = 0x80005;
 const LENS_FACING_FRONT: i32 = 0;
 const IMAGE_FORMAT_YUV_420_888: i32 = 0x23;
@@ -657,6 +659,20 @@ impl Camera {
         {
             let mode: i32 = if self.preview.is_some() { 1 } else { 2 };
             (api.set_entry_i32)(self.request, tag, 1, &mode);
+        }
+
+        // Allow lower min FPS (10..30) so front camera AE can extend exposure in dark rooms,
+        // and bias AE exposure compensation slightly brighter during lockscreen auth.
+        let fps_range: [i32; 2] = [10, 30];
+        let _ = (api.set_entry_i32)(
+            self.request,
+            CONTROL_AE_TARGET_FPS_RANGE,
+            2,
+            fps_range.as_ptr(),
+        );
+        if self.preview.is_none() {
+            let ev: i32 = 2;
+            let _ = (api.set_entry_i32)(self.request, CONTROL_AE_EXPOSURE_COMPENSATION, 1, &ev);
         }
 
         let usage = if self.secure {
