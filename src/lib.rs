@@ -3,6 +3,7 @@
 #![allow(deprecated)]
 
 pub mod camera;
+pub mod engine;
 pub mod service;
 pub mod log;
 pub mod seccam;
