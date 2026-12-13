@@ -598,22 +598,44 @@ pub fn process_frame(nv12: &[u8]) -> (bool, u32) {
             ActiveMode::Authenticating => {
                 s.auth_frame_count = s.auth_frame_count.saturating_add(1);
                 let y_len = (WIDTH * HEIGHT) as usize;
+                let mut hist = [0u32; 256];
                 let mut sum: u64 = 0;
-                let mut cnt: u64 = 0;
+                let mut cnt: u32 = 0;
                 let mut idx = 0usize;
                 while idx < y_len {
-                    sum += nv12[idx] as u64;
+                    let v = nv12[idx];
+                    hist[v as usize] += 1;
+                    sum += v as u64;
                     cnt += 1;
                     idx += 16;
                 }
-                let avg_y = (sum / cnt.max(1)) as u32;
-                let (auth_img, boosted) = if avg_y > 0 && avg_y < 55 {
-                    let gain = (88.0f32 / (avg_y as f32)).clamp(1.2, 3.2);
+                let avg_y = (sum / (cnt.max(1) as u64)) as u32;
+                let (auth_img, boosted) = if avg_y > 0 && avg_y < 60 {
+                    // Find ~p5 black floor and ~p98 highlight from sampled histogram
+                    let lo_target = cnt / 20;
+                    let hi_target = cnt - (cnt / 50).max(1);
+                    let mut acc = 0u32;
+                    let mut p5 = 0u8;
+                    let mut p98 = 255u8;
+                    let mut got_lo = false;
+                    for (val, &c) in hist.iter().enumerate() {
+                        acc += c;
+                        if !got_lo && acc >= lo_target {
+                            p5 = val as u8;
+                            got_lo = true;
+                        }
+                        if acc >= hi_target {
+                            p98 = val as u8;
+                            break;
+                        }
+                    }
+                    let span = (p98 as i32 - p5 as i32).max(12) as f32;
+                    let gamma = if avg_y < 22 { 0.62f32 } else { 0.78f32 };
                     let mut lut = [0u8; 256];
                     for (i, out) in lut.iter_mut().enumerate() {
-                        let norm = (i as f32) / 255.0;
-                        let lifted = (norm.powf(0.75) * gain * 255.0).clamp(0.0, 255.0);
-                        *out = lifted as u8;
+                        let norm = ((i as f32 - p5 as f32) / span).clamp(0.0, 1.0);
+                        let lifted = 12.0 + norm.powf(gamma) * 218.0;
+                        *out = lifted.clamp(0.0, 255.0) as u8;
                     }
                     s.luma_buf.resize(expected, 128);
                     for i in 0..y_len {
@@ -649,7 +671,7 @@ pub fn process_frame(nv12: &[u8]) -> (bool, u32) {
                     if s.auth_frame_count == 1 || s.auth_frame_count % 8 == 0 {
                         logi!("SenseTime auth frame={} rc={rc} avg_y={avg_y} boosted={boosted}", s.auth_frame_count);
                     }
-                    let hint = if avg_y < 18 && rc == 1 {
+                    let hint = if avg_y < 16 {
                         HINT_TOO_DARK
                     } else {
                         map_st_status_to_hint(rc)
