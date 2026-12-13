@@ -253,6 +253,23 @@ fn run_enroll(
             return;
         }
     };
+    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let (res_tx, res_rx) = std::sync::mpsc::channel::<(u32, u32)>();
+    let worker_busy = Arc::new(AtomicBool::new(false));
+    let worker_busy_bg = Arc::clone(&worker_busy);
+    let worker_handle = thread::Builder::new()
+        .name("face-enroll-st".into())
+        .spawn(move || {
+            while let Ok(mut nv12) = frame_rx.recv() {
+                let res = unlock::process_frame_with_no_secure(&mut nv12);
+                worker_busy_bg.store(false, Ordering::Release);
+                if res_tx.send(res).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok();
+
     let deadline = Instant::now() + ENROLL_TIMEOUT;
     let mut timed_out = false;
     let mut first_frame_at: Option<Instant> = None;
@@ -266,12 +283,21 @@ fn run_enroll(
         if cancel.load(Ordering::SeqCst) {
             break;
         }
-        let Some(image) = camera.acquire_latest() else {
-            continue;
-        };
-        let result = unsafe { camera.process(image) };
-        camera.delete_image(image);
-        if let Some((status, info)) = result {
+        // Always drain ImageReader immediately so Camera2 never stalls the live preview.
+        while let Some(image) = camera.acquire_latest() {
+            if !worker_busy.load(Ordering::Acquire) {
+                if let Some(nv12) = camera.copy_nv12_and_release(image) {
+                    worker_busy.store(true, Ordering::Release);
+                    if frame_tx.try_send(nv12).is_err() {
+                        worker_busy.store(false, Ordering::Release);
+                    }
+                }
+            } else {
+                camera.delete_image(image);
+            }
+        }
+        let mut finished = false;
+        while let Ok((status, info)) = res_rx.try_recv() {
             if status == unlock::FRAME_PROCESSING {
                 let now = Instant::now();
                 if first_frame_at.is_none() {
@@ -299,29 +325,37 @@ fn run_enroll(
                     logw!("onEnrollmentFrame callback failed: {e:?}");
                 }
             } else if status == unlock::FRAME_FINISHED {
-                // SenseTime GPU enroll completes in 1-2 frames; keep camera preview
-                // streaming smoothly while stepping remaining progress 5->4->3->2->1
-                // so ColorOS FaceEnrollNewActivity renders a smooth live preview.
-                let mut rem = progress_remaining.min(4);
-                while rem >= 1 && !cancel.load(Ordering::SeqCst) && camera::camera_error() == 0 {
-                    notify_enroll_progress(&callback, 0, rem);
-                    let step_deadline = Instant::now() + Duration::from_millis(160);
-                    while Instant::now() < step_deadline
-                        && !cancel.load(Ordering::SeqCst)
-                        && camera::camera_error() == 0
-                    {
-                        if !camera::wait_frame(step_deadline) {
-                            break;
-                        }
-                        while let Some(img) = camera.acquire_latest() {
-                            camera.delete_image(img);
-                        }
-                    }
-                    rem -= 1;
-                }
+                finished = true;
                 break;
             }
         }
+        if finished {
+            // SenseTime GPU enroll completes in 1-2 frames; keep camera preview
+            // streaming smoothly while stepping remaining progress 4->3->2->1
+            // so ColorOS FaceEnrollNewActivity renders a smooth live preview.
+            let mut rem = progress_remaining.min(4);
+            while rem >= 1 && !cancel.load(Ordering::SeqCst) && camera::camera_error() == 0 {
+                notify_enroll_progress(&callback, 0, rem);
+                let step_deadline = Instant::now() + Duration::from_millis(160);
+                while Instant::now() < step_deadline
+                    && !cancel.load(Ordering::SeqCst)
+                    && camera::camera_error() == 0
+                {
+                    if !camera::wait_frame(step_deadline) {
+                        break;
+                    }
+                    while let Some(img) = camera.acquire_latest() {
+                        camera.delete_image(img);
+                    }
+                }
+                rem -= 1;
+            }
+            break;
+        }
+    }
+    drop(frame_tx);
+    if let Some(h) = worker_handle {
+        let _ = h.join();
     }
     let enrollment_id = unlock::enroll_end();
     let camera_error = camera::camera_error();

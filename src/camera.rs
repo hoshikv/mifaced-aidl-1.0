@@ -20,7 +20,7 @@ const USAGE_CPU_READ_OFTEN: u64 = 3;
 const USAGE_PROTECTED: u64 = 0x4000;
 const IMAGE_WIDTH: i32 = 640;
 const IMAGE_HEIGHT: i32 = 480;
-const MAX_IMAGES: i32 = 4;
+const MAX_IMAGES: i32 = 8;
 
 type Status = i32;
 
@@ -768,6 +768,24 @@ impl Camera {
 
     pub fn delete_image(&self, image: *mut c_void) {
         unsafe { (self.api.image_delete)(image) };
+    }
+
+    /// Copies a non-secure YUV_420_888 image into a contiguous NV12 buffer and
+    /// immediately returns the `AImage` buffer to Camera2 so the preview pipeline never stalls.
+    pub fn copy_nv12_and_release(&self, image: *mut c_void) -> Option<Vec<u8>> {
+        let out = if self.secure {
+            None
+        } else {
+            unsafe {
+                YuvImage::from_image(self.api, image).map(|yuv| {
+                    let mut data = vec![0u8; ((yuv.width * yuv.height * 3) / 2) as usize];
+                    yuv.to_nv12(&mut data);
+                    data
+                })
+            }
+        };
+        self.delete_image(image);
+        out
     }
 
     pub unsafe fn process(&self, image: *mut c_void) -> Option<(u32, u32)> {
