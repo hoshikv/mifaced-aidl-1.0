@@ -9,7 +9,7 @@ const HEIGHT: usize = 480;
 const DESC_LEN: usize = 256;
 const ENROLL_SAMPLES: usize = 5;
 const ENROLL_MIN_INTERVAL_MS: u128 = 320;
-const AUTH_MATCH_THRESHOLD: f32 = 0.55;
+const AUTH_MATCH_THRESHOLD: f32 = 0.54;
 const AUTH_CONFIRM_FRAMES: u32 = 1;
 
 const MAGIC: &[u8; 8] = b"MIFACE2D";
@@ -205,11 +205,8 @@ impl EngineState {
     }
 }
 
-/// Analyzes a 640x480 NV12 frame:
-/// 1. Validates illumination (too dark / too bright).
-/// 2. Detects human skin-tone region in UV plane (YCbCr skin cluster) + face sharpness/structure.
-/// 3. Extracts a 256-dim L2-normalized spatial HOG + local contrast facial descriptor.
-fn extract_face_descriptor(nv12: &[u8]) -> Result<[f32; DESC_LEN], u32> {
+/// Detects the face bounding box & centroid in a 640x480 NV12 frame.
+fn detect_face_roi(nv12: &[u8]) -> Result<(usize, usize, usize), u32> {
     let y_size = WIDTH * HEIGHT;
     let uv_size = y_size / 2;
     if nv12.len() < y_size + uv_size {
@@ -248,7 +245,7 @@ fn extract_face_descriptor(nv12: &[u8]) -> Result<[f32; DESC_LEN], u32> {
             let cb = uv_plane[uv_idx];
             let cr = uv_plane[uv_idx + 1];
             // YCbCr skin cluster (tolerant across lighting conditions)
-            if yv > 30 && (72..=132).contains(&cb) && (128..=180).contains(&cr) {
+            if yv > 24 && (70..=135).contains(&cb) && (126..=182).contains(&cr) {
                 skin_pts += 1;
                 skin_x_sum += col as u64;
                 skin_y_sum += row as u64;
@@ -291,16 +288,22 @@ fn extract_face_descriptor(nv12: &[u8]) -> Result<[f32; DESC_LEN], u32> {
 
     let box_w = max_sx.saturating_sub(min_sx);
     let box_h = max_sy.saturating_sub(min_sy);
-    if box_w < 72 || box_h < 72 {
+    if box_w < 64 || box_h < 64 {
         return Err(HINT_TOO_FAR);
     }
 
-    // Center crop around detected face centroid, clamped to image bounds
     let cx = (skin_x_sum / skin_pts) as usize;
     let cy = (skin_y_sum / skin_pts) as usize;
     let half = ((box_w.max(box_h) * 5) / 8).clamp(80, 190);
-    let rx0 = cx.saturating_sub(half).min(WIDTH - 160);
-    let ry0 = cy.saturating_sub(half).min(HEIGHT - 160);
+    Ok((cx, cy, half))
+}
+
+/// Extracts a 256-dim L2-normalized spatial HOG + local contrast descriptor
+/// from a centered crop `(cx, cy, half)` in the Y plane.
+fn extract_descriptor_at(y_plane: &[u8], cx: usize, cy: usize, half: usize) -> Result<[f32; DESC_LEN], u32> {
+    let half = half.clamp(70, 210);
+    let rx0 = cx.saturating_sub(half).min(WIDTH - 140);
+    let ry0 = cy.saturating_sub(half).min(HEIGHT - 140);
     let rx1 = (rx0 + half * 2).min(WIDTH);
     let ry1 = (ry0 + half * 2).min(HEIGHT);
     let rw = rx1 - rx0;
@@ -554,72 +557,111 @@ pub fn authenticate_end() -> Option<(i32, i64, i64, u64)> {
 /// Processes a non-secure 640x480 NV12 frame.
 /// Returns `(finished: bool, hint_code: u32)`.
 pub fn process_frame(nv12: &[u8]) -> (bool, u32) {
-    let desc = match extract_face_descriptor(nv12) {
-        Ok(d) => d,
+    let (cx, cy, half) = match detect_face_roi(nv12) {
+        Ok(roi) => roi,
         Err(hint) => return (false, hint),
     };
+    let y_plane = &nv12[..(WIDTH * HEIGHT)];
 
-    with_engine(|s| match s.mode {
+    let mode = with_engine(|s| s.mode);
+    match mode {
         ActiveMode::Enrolling => {
-            let now = Instant::now();
-            if let Some(prev) = s.last_sample_at {
-                if now.duration_since(prev).as_millis() < ENROLL_MIN_INTERVAL_MS {
-                    return (false, HINT_GOOD);
+            let desc = match extract_descriptor_at(y_plane, cx, cy, half) {
+                Ok(d) => d,
+                Err(hint) => return (false, hint),
+            };
+            with_engine(|s| {
+                if s.mode != ActiveMode::Enrolling {
+                    return (false, HINT_NOT_DETECTED);
                 }
-            }
-            s.enroll_samples.push(desc);
-            s.last_sample_at = Some(now);
-            logi!(
-                "engine enroll sample {}/{}",
-                s.enroll_samples.len(),
-                ENROLL_SAMPLES
-            );
-            if s.enroll_samples.len() >= ENROLL_SAMPLES {
-                let face_id = s.next_face_id;
-                s.next_face_id += 1;
-                if s.authenticator_id == 0 {
-                    s.authenticator_id = (random_u64() & 0x7fff_ffff_ffff_ffff) as i64;
-                }
-                let samples = std::mem::take(&mut s.enroll_samples);
-                s.templates.push(FaceTemplate { id: face_id, samples });
-                s.enrolled_face_id = Some(face_id);
-                s.save_to_disk();
-                logi!("engine enroll complete face_id={face_id}");
-                (true, HINT_GOOD)
-            } else {
-                (false, HINT_GOOD)
-            }
-        }
-        ActiveMode::Authenticating => {
-            let mut best_id = 0i32;
-            let mut best_score = 0f32;
-            for tpl in &s.templates {
-                for sample in &tpl.samples {
-                    let sim = cosine_sim(&desc, sample);
-                    if sim > best_score {
-                        best_score = sim;
-                        best_id = tpl.id;
+                let now = Instant::now();
+                if let Some(prev) = s.last_sample_at {
+                    if now.duration_since(prev).as_millis() < ENROLL_MIN_INTERVAL_MS {
+                        return (false, HINT_GOOD);
                     }
                 }
-            }
-            if best_id != 0 && best_score >= AUTH_MATCH_THRESHOLD {
-                if s.auth_last_candidate == best_id {
-                    s.auth_confirm_count += 1;
+                s.enroll_samples.push(desc);
+                s.last_sample_at = Some(now);
+                logi!(
+                    "engine enroll sample {}/{}",
+                    s.enroll_samples.len(),
+                    ENROLL_SAMPLES
+                );
+                if s.enroll_samples.len() >= ENROLL_SAMPLES {
+                    let face_id = s.next_face_id;
+                    s.next_face_id += 1;
+                    if s.authenticator_id == 0 {
+                        s.authenticator_id = (random_u64() & 0x7fff_ffff_ffff_ffff) as i64;
+                    }
+                    let samples = std::mem::take(&mut s.enroll_samples);
+                    s.templates.push(FaceTemplate { id: face_id, samples });
+                    s.enrolled_face_id = Some(face_id);
+                    s.save_to_disk();
+                    logi!("engine enroll complete face_id={face_id}");
+                    (true, HINT_GOOD)
                 } else {
-                    s.auth_last_candidate = best_id;
-                    s.auth_confirm_count = 1;
+                    (false, HINT_GOOD)
                 }
-                if s.auth_confirm_count >= AUTH_CONFIRM_FRAMES {
-                    s.auth_matched_id = Some(best_id);
-                    logi!("engine auth matched face_id={best_id} score={best_score:.3}");
-                    return (true, HINT_GOOD);
+            })
+        }
+        ActiveMode::Authenticating => {
+            // Multi-scale & multi-offset matching (~1.5ms total) so slight head
+            // tilt, viewing angle, or distance shifts match on the first frame.
+            let shift = (half / 8).max(12);
+            let candidates = [
+                (cx, cy, half),
+                (cx, cy, (half * 85) / 100),
+                (cx, cy, (half * 118) / 100),
+                (cx, cy.saturating_sub(shift), half),
+                (cx, (cy + shift).min(HEIGHT - 1), half),
+            ];
+            let mut descs = Vec::with_capacity(candidates.len());
+            let mut last_err = HINT_BLURRY;
+            for &(ccx, ccy, chalf) in &candidates {
+                match extract_descriptor_at(y_plane, ccx, ccy, chalf) {
+                    Ok(d) => descs.push(d),
+                    Err(e) => last_err = e,
                 }
-                (false, HINT_GOOD)
-            } else {
-                s.auth_confirm_count = 0;
-                (false, HINT_NOT_DETECTED)
             }
+            if descs.is_empty() {
+                return (false, last_err);
+            }
+            with_engine(|s| {
+                if s.mode != ActiveMode::Authenticating {
+                    return (false, HINT_NOT_DETECTED);
+                }
+                let mut best_id = 0i32;
+                let mut best_score = 0f32;
+                for desc in &descs {
+                    for tpl in &s.templates {
+                        for sample in &tpl.samples {
+                            let sim = cosine_sim(desc, sample);
+                            if sim > best_score {
+                                best_score = sim;
+                                best_id = tpl.id;
+                            }
+                        }
+                    }
+                }
+                if best_id != 0 && best_score >= AUTH_MATCH_THRESHOLD {
+                    if s.auth_last_candidate == best_id {
+                        s.auth_confirm_count += 1;
+                    } else {
+                        s.auth_last_candidate = best_id;
+                        s.auth_confirm_count = 1;
+                    }
+                    if s.auth_confirm_count >= AUTH_CONFIRM_FRAMES {
+                        s.auth_matched_id = Some(best_id);
+                        logi!("engine auth matched face_id={best_id} score={best_score:.3}");
+                        return (true, HINT_GOOD);
+                    }
+                    (false, HINT_GOOD)
+                } else {
+                    s.auth_confirm_count = 0;
+                    (false, HINT_NOT_DETECTED)
+                }
+            })
         }
         ActiveMode::Idle => (false, HINT_NOT_DETECTED),
-    })
+    }
 }
