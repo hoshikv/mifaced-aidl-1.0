@@ -213,7 +213,7 @@ fn base_frame(info: u32) -> BaseFrame {
 }
 
 // Settings/ColorOS understands the help codes below directly as `acquiredInfo`.
-// The stock Xiaomi TA reports its own vendor info codes, which the OPlus
+// The SenseTime engine reports its own vendor info codes, which the OPlus
 // framework maps to helpCode = vendorCode + 1000 and then ignores, so map them
 // onto codes the ColorOS enrollment UI has strings for. Unknown codes fall back
 // to the generic "keep your face in the frame" tip.

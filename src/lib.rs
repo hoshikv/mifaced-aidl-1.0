@@ -7,7 +7,6 @@ pub mod engine;
 pub mod service;
 pub mod log;
 pub mod seccam;
-pub mod ta;
 pub mod unlock;
 
 #[path = "gen/android/hardware/biometrics/common/AuthenticateReason.rs"]

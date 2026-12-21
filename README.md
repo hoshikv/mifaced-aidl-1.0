@@ -4,8 +4,8 @@ A Rust implementation of the Android Face HAL (AIDL V3) and the Xiaomi
 `IMiSecCam` HAL for the Xiaomi `marble` platform, with OPlus/ColorOS
 compatibility.
 
-The executable replaces the stock `/odm/bin/hw/mifaced` and provides two Binder
-services:
+The executable replaces the stock `/vendor/bin/mifaced@1.0` (the `miface@1.0`
+HIDL service binary) and provides two Binder services:
 
 - `android.hardware.biometrics.face.IFace/default`
 - `vendor.xiaomi.hardware.seccam.IMiSecCam/default`
@@ -20,13 +20,13 @@ The implementation is a single Rust binary. No C++, JNI, HIDL, Soong module, or
 AIDL compiler is required at build time; the generated AIDL bindings are checked
 into `src/`.
 
-> **Note**: The repository originally targeted the reverse-engineered
-> `seccammil` `0x80xx` QSEECom TA protocol from `marble`'s
-> `/vendor/lib64/libmiface.so` (`mifaced@1.0` HIDL). Recognition now runs in
-> userspace through the SenseTime engine; `src/ta.rs` keeps the QSEECom TA
-> transport code, but it is not wired into the active HAL path. Stock `marble`
-> `/vendor/firmware_mnt/image/` does not include `seccammil.mdt` or
-> `facemodel.bin`.
+> **Note**: This HAL does not use Qualcomm QSEECom or a Trusted Application
+> (TA). There is no `libQSEEComAPI` call, no `seccammil`/`keymaster64` TA, and
+> no TA firmware or face model requirement. Camera frames are processed
+> entirely in userspace (non-secure NV12) through the SenseTime engine, and the
+> HAT is synthesized in userspace. The earlier QSEECom TA transport code has
+> been removed; stock `marble` `/vendor/firmware_mnt/image/` does not include
+> `seccammil.mdt` or `facemodel.bin` anyway.
 
 ## Scope and status
 
@@ -42,7 +42,7 @@ into `src/`.
 | SenseTime OpenCL GPU engine | Implemented (runtime `dlopen`) |
 | Low-light authentication boost | Implemented (heuristic) |
 | `IMiSecCam` | Compatibility stub |
-| QSEECom `seccammil` `0x80xx` transport | Retained in `src/ta.rs`, inactive |
+| QSEECom / Trusted Application (TA) | Not used; transport code removed |
 | Proprietary engine library | Not included |
 
 This repository contains only the non-secure-side HAL. The
@@ -62,7 +62,7 @@ Camera2 NDK.
 └────┼────────────────────────────────────────────────────────────────┘
      │
 ┌────▼────────────────────────────────────────────────────────────────┐
-│ /odm/bin/hw/mifaced (this project)                                  │
+│ /vendor/bin/mifaced@1.0 (this project)                              │
 │                                                                     │
 │  main.rs ──── registers Binder services, joins thread pool          │
 │  service.rs ─ IFace / ISession state machine, callbacks, workers    │
@@ -70,29 +70,24 @@ Camera2 NDK.
 │  engine.rs ── SenseTime OpenCL GPU engine binding, template storage │
 │  camera.rs ── Camera2 NDK FFI, image reader, preview surface        │
 │  seccam.rs ── IMiSecCam Binder endpoint                             │
-│  ta.rs ────── QSEECom/seccammil transport (inactive)                │
 └────┬──────────────────────────────┬─────────────────────────────────┘
-     │ dlopen/dlsym                  │ dlopen/dlsym (ta.rs, inactive)
+     │ dlopen/dlsym                  │ dlopen/dlsym
      │                              │
 ┌────▼──────────────────┐   ┌───────▼─────────────────────────────────┐
-│ libcamera2ndk_vendor  │   │ libQSEEComAPI + libdmabufheap           │
-│ libmediandk           │   │                                         │
-│ libnativewindow       │   │  seccammil / keymaster64 TAs            │
-│                       │   │  (not used by the active path)          │
-│ Front camera,          │   └────────────────────────────────────────┘
-│ NV12 frames           │
-└─────┬─────────────────┘
-      │ in-process call (dlopen)
-┌─────▼────────────────────────────────────────────────────────────────┐
-│ libstfaceunlockocl.so (SenseTime HyperOS FaceAuth engine)           │
-│  license check, templates, enroll, unlock, GPU inference            │
-│  storage: /data/vendor_de/<user>/facedata                           │
-└──────────────────────────────────────────────────────────────────────┘
+│ libcamera2ndk_vendor  │   │ libstfaceunlockocl.so                   │
+│ libmediandk           │   │ (SenseTime HyperOS FaceAuth engine)     │
+│ libnativewindow       │   │                                         │
+│                       │   │  license check, templates, enroll,      │
+│ Front camera,          │   │  unlock, GPU inference                  │
+│ NV12 frames           │   │  storage: /data/vendor_de/<user>/...    │
+└───────────────────────┘   └─────────────────────────────────────────┘
 ```
 
 Face templates and matching live inside the vendor SenseTime engine, which runs
 in the same process as the HAL. The HAL forwards raw NV12 frames to it and
 reports match results plus a synthesized `HardwareAuthToken` to the framework.
+There is no TEE, TA, or QSEECom boundary: frames, templates, and matching all
+stay in normal userspace.
 
 ## Runtime model
 
@@ -198,7 +193,6 @@ Every tracked path is listed below. The local `.cargo/config.toml` is ignored.
 │   ├── seccam.rs
 │   ├── service.rs
 │   ├── st_license.txt
-│   ├── ta.rs
 │   └── unlock.rs
 ├── vendor
 │   └── binder_ndk_sys
@@ -254,7 +248,6 @@ Path responsibilities:
 | `src/unlock.rs` | HAL-to-engine shim, status constants, HAT construction |
 | `src/engine.rs` | SenseTime OpenCL GPU engine FFI, template metadata, low-light boost |
 | `src/camera.rs` | Camera2 NDK FFI, image reader, preview `NativeHandle`, camera reuse |
-| `src/ta.rs` | QSEECom / `seccammil` `0x80xx` transport (retained, inactive) |
 | `src/seccam.rs` | `IMiSecCam` compatibility service |
 | `src/log.rs` | `logd!`/`logi!`/`logw!`/`loge!` macros over `__android_log_print` |
 | `src/st_license.txt` | SenseTime FaceAuth license blob embedded with `include_str!` |
@@ -389,8 +382,8 @@ timeout → `TIMEOUT`, cancel → `CANCELED`, otherwise `UNABLE_TO_PROCESS`.
    `unlock::authenticate_start()`, which resets the engine, sets orientation,
    and requires at least one enrolled face. If no face is enrolled, the start
    fails and `UNABLE_TO_PROCESS` is reported.
-3. The HAL starts a `face-authenticate` worker thread. The legacy TA lockout
-   results (`AUTHENTICATE_SUCCESS` → `onLockoutTimed`, `AUTHENTICATE_RETRY` →
+3. The HAL starts a `face-authenticate` worker thread. The lockout result
+   statuses (`AUTHENTICATE_SUCCESS` → `onLockoutTimed`, `AUTHENTICATE_RETRY` →
    `onLockoutPermanent`) are still handled in `service.rs`, but the SenseTime
    engine never returns them.
 4. The front camera is opened without a preview surface. Because the preview
@@ -672,37 +665,28 @@ outputs, free preview outputs, delete image reader, free container, free
 request, close camera device, delete camera manager. The camera busy flag is
 cleared after teardown.
 
-## TA / QSEECom module (retained, inactive)
+## No TA / QSEECom
 
-`src/ta.rs` is compiled into the library but is no longer referenced by the active
-HAL path. It preserves the reverse-engineered marble `mifaced@1.0` HIDL /
-`libmiface.so` `seccammil` protocol for reference or future TEE integration:
+This HAL does not use a Qualcomm Trusted Application (TA), QSEECom, or the
+secure world at all:
 
-- Dynamically loads `libQSEEComAPI.so` and `libdmabufheap.so`, resolving
-  `QSEECom_start_app`, optional `QSEECom_start_app_V2`,
-  `QSEECom_send_cmd`, optional `QSEECom_send_modified_cmd_64`, optional
-  `QSEECom_set_bandwidth`, `QSEECom_shutdown_app`, and DMA-BUF heap allocation
-  helpers.
-- Selects TA `seccammi` on `ro.product.odm.device=cetus`, otherwise `seccammil`.
-- TA firmware search paths: `/vendor/firmware_mnt/image`,
-  `vendor/firmware_mnt/image`, `/firmware/image`, `/system/etc/firmware`, with
-  optional in-memory `.mbn` loading via `QSEECom_start_app_V2`.
-- Shared buffer layout: `0x440` request + `0x440` response = `0x880` total,
-  preview buffer size `0x7d000`, ION address offset `0x408`, ION length offset
-  `0x410`.
-- Initialization handshake:
-  - `keymaster64` (`sb_size 0x800`, request `0x40`, response `0x7c0`) command
-    `0x205` parameter `0x10` to fetch the auth-token HMAC key (retried up to 5
-    times);
-  - `0x8011` to hand the HAT key to `seccammil`;
-  - `0x8001` to load `/vendor/firmware_mnt/image/facemodel.bin` through a
-    DMA-BUF ION buffer when the file exists;
-  - `0x800e` to register a `0x7d000` preview buffer and keep it alive for the
-    TA lifetime.
-- DMA-BUF allocation tries heaps `qcom,qseecom`, `qcom,system`, then `system`.
+- `libQSEEComAPI.so` and `libdmabufheap.so` are not loaded.
+- No `seccammil`, `seccammi`, or `keymaster64` TA is started, and no `0x80xx`
+  TA command is sent.
+- No `/vendor/firmware_mnt/image/facemodel.bin`, `.mdt`, or `.mbn` firmware is
+  read or required.
+- No buffer file descriptor is forwarded to a TA. All camera frames are copied
+  in userspace as non-secure NV12 and passed to `libstfaceunlockocl.so` in the
+  same process.
+- The `HardwareAuthToken` is constructed in userspace with a zeroed MAC rather
+  than being signed by a keymaster TA.
 
-Stock `marble` firmware does not ship `seccammil.mdt` or `facemodel.bin`; this is
-why the active path uses the userspace SenseTime engine instead.
+The earlier reverse-engineered `seccammil` `0x80xx` QSEECom transport
+(`src/ta.rs`) was unreachable from the active SenseTime engine path and has
+been removed. Stock `marble` firmware also does not ship `seccammil.mdt` or
+`facemodel.bin`. The `IMiSecCam` stub still returns `-14`
+(`ERR_TA_UNAVAILABLE`) to vendor clients that probe the secure-camera
+interface, which is accurate: no TA backs this HAL.
 
 ## Binder and AIDL binding
 
@@ -816,22 +800,25 @@ API 32.
 
 ## Deployment
 
-The stock firmware keeps the vendor HAL at `/odm/bin/hw/mifaced` on a read-only
-partition. A non-persistent deployment bind-mounts the new binary over it:
+On `marble` the stock vendor HAL is `/vendor/bin/mifaced@1.0` on a read-only
+partition. It is run by the init service `vendor.miface-hal-1-0` (defined in
+`/vendor/etc/init/vendor.xiaomi.hardware.miface@1.0-service.rc`, class
+`late_start`, user/group `system`, started when
+`init.svc.vendor.ssgtzd=*`). A non-persistent deployment bind-mounts the new
+binary over it:
 
 ```sh
 adb push target/aarch64-linux-android/release/mifaced /data/local/tmp/mifaced-rust
 adb shell su -c 'chmod 755 /data/local/tmp/mifaced-rust'
 adb shell su -c 'chcon u:object_r:hal_miface_default_exec:s0 /data/local/tmp/mifaced-rust'
-adb shell su -c 'stop vendor.miface'
-adb shell su -c 'umount /odm/bin/hw/mifaced 2>/dev/null'
-adb shell su -c 'mount --bind /data/local/tmp/mifaced-rust /odm/bin/hw/mifaced'
-adb shell su -c 'start vendor.miface'
+adb shell su -c 'stop vendor.miface-hal-1-0'
+adb shell su -c 'umount /vendor/bin/mifaced@1.0 2>/dev/null'
+adb shell su -c 'mount --bind /data/local/tmp/mifaced-rust /vendor/bin/mifaced@1.0'
+adb shell su -c 'start vendor.miface-hal-1-0'
 ```
 
-The existing init service is `vendor.miface`. The binary must run with the
-SELinux label and process context expected by that service. The bind mount and
-the process state are lost on reboot.
+The binary must run with the SELinux label and process context expected by that
+service. The bind mount and the process state are lost on reboot.
 
 The device must already provide:
 
@@ -844,8 +831,8 @@ The device must already provide:
 - permission for the face HAL domain to access the camera and vendor data;
 - the stock face HAL init service and its dependency ordering.
 
-No engine `.so`, camera library, TA image, or firmware file is installed by
-this repository.
+No engine `.so`, camera library, or firmware file is installed by this
+repository.
 
 ## Diagnostics
 
@@ -918,8 +905,8 @@ bring-up hook; remove the marker to disable it.
 - Fixed timeouts: 60 seconds for enrollment, 5 seconds for authentication.
 - `IMiSecCam` is a service-discovery stub, not a functioning secure-camera
   implementation.
-- `src/ta.rs` is retained but inactive; the `seccammil`/`keymaster64` QSEECom
-  path is not exercised by the active HAL.
+- No TA or QSEECom is used: the HAL does not load `libQSEEComAPI`, does not
+  start any TA, and does not require TA firmware or `facemodel.bin`.
 - The checked-in AIDL bindings are fixed to the version/hash values listed
   above; changing them requires regenerating the binding files.
 - Proprietary engine behavior (template format, matching thresholds, liveness
@@ -941,6 +928,10 @@ Trust boundaries:
 - **HAL to framework**: authentication success reports a synthesized
   `HardwareAuthToken` with an all-zero MAC rather than a TEE/Keymaster-signed
   token.
+- **No TEE/TA boundary**: the HAL does not call QSEECom or any Trusted
+  Application. Camera frames, template storage, and matching are all in normal
+  userspace, so the secure-world isolation of a stock TA-backed HAL is not
+  present.
 
 The HAL does not itself store biometric templates or cryptographic keys beyond
 the engine metadata. It runs as the vendor face HAL and therefore requires the
@@ -961,6 +952,7 @@ The vendored `binder_ndk_sys` crate is Apache-2.0, and the checked-in AIDL
 bindings derive from Android interface definitions.
 
 Lineage: the OPlus enrollment policy and preview-surface parking layer came from
-`oplus-mifaced-rs`; the originally reverse-engineered `seccammil` `0x80xx`
-QSEECom protocol came from `miface-hidl-rs` / marble's `libmiface.so`.
-Recognition is now performed by the HyperOS SenseTime OpenCL GPU engine.
+`oplus-mifaced-rs`; an early iteration reverse-engineered the `seccammil`
+`0x80xx` QSEECom protocol from `miface-hidl-rs` / marble's `libmiface.so`, and
+that unused QSEECom/TA transport has since been removed. Recognition is
+performed entirely in userspace by the HyperOS SenseTime OpenCL GPU engine.

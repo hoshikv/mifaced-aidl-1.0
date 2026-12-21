@@ -36,7 +36,7 @@ impl MiSecCamTrait for MiSecCam {
             logw!("NativeHandle is nullptr");
             return Ok(ERR_INVALID_HANDLE);
         }
-        logw!("initSecCam: seccammi/TA implementation is not available");
+        logw!("initSecCam: secure camera is not implemented (no TA/QSEECom)");
         Ok(ERR_TA_UNAVAILABLE)
     }
 
@@ -55,7 +55,7 @@ impl MiSecCamTrait for MiSecCam {
         if image.fds.is_empty() {
             return Ok(ERR_INVALID_HANDLE);
         }
-        logw!("getSecImg: seccammi/faceutils TA implementation is not available");
+        logw!("getSecImg: secure camera is not implemented (no TA/QSEECom)");
         Ok(ERR_TA_UNAVAILABLE)
     }
 
