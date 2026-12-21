@@ -231,6 +231,7 @@ Every tracked path is listed below. The local `.cargo/config.toml` is ignored.
 ├── .gitignore
 ├── Cargo.lock
 ├── Cargo.toml
+├── LICENSE
 ├── README.md
 └── build.sh
 ```
@@ -258,6 +259,7 @@ Path responsibilities:
 | `vendor/binder_ndk_sys/` | Patched Binder NDK bindings and target stub build |
 | `Cargo.toml` | Crate manifest, release profile, local `binder_ndk_sys` patch |
 | `Cargo.lock` | Reproducible dependency versions |
+| `LICENSE` | MIT license for this project |
 
 The `target/` directory is build output and is not tracked.
 
@@ -940,8 +942,7 @@ access.
 
 ## License and credits
 
-No license file is currently included for this project. Add an explicit license
-before redistributing it.
+This project is licensed under the MIT License. See `LICENSE`.
 
 `src/st_license.txt` is the SenseTime FaceAuth license blob from the target
 device firmware. Per its header, it remains the property of SenseTime and may
