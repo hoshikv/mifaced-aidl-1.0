@@ -953,7 +953,7 @@ The vendored `binder_ndk_sys` crate is Apache-2.0, and the checked-in AIDL
 bindings derive from Android interface definitions.
 
 Lineage: the OPlus enrollment policy and preview-surface parking layer came from
-`oplus-mifaced-rs`; an early iteration reverse-engineered the `seccammil`
+`mifaced-aidl-TA`; an early iteration reverse-engineered the `seccammil`
 `0x80xx` QSEECom protocol from `miface-hidl-rs` / marble's `libmiface.so`, and
 that unused QSEECom/TA transport has since been removed. Recognition is
 performed entirely in userspace by the HyperOS SenseTime OpenCL GPU engine.
