@@ -1,8 +1,8 @@
-# mifaced-aidl-marble
+# mifaced-aidl-1.0
 
 A Rust implementation of the Android Face HAL (AIDL V3) and the Xiaomi
-`IMiSecCam` HAL for the Xiaomi `marble` platform, with OPlus/ColorOS
-compatibility.
+`IMiSecCam` HAL from the Xiaomi `marble` platform, with Oplus/ColorOS
+compatibility and other oem supports
 
 The executable replaces the stock `/vendor/bin/mifaced@1.0` (the `miface@1.0`
 HIDL service binary) and provides two Binder services:
